@@ -51,6 +51,28 @@ BEGIN
 END;
 $create_users$;
 
+-- Seed an OAuth identity for the orphan user so it represents an existing
+-- Google/SSO account with no encrypted_password (the case fixed by migration
+-- 20261210120300).  The identity row is what create_organization_invitation
+-- now checks to distinguish OAuth accounts from email-only stub accounts.
+INSERT INTO auth.identities (
+  id, user_id, provider_id, provider, identity_data,
+  created_at, updated_at, last_sign_in_at
+)
+VALUES (
+  gen_random_uuid(),
+  current_setting('clyvora.test.orphan')::uuid,
+  'google|orphan-' || current_setting('clyvora.test.orphan'),
+  'google',
+  pg_catalog.jsonb_build_object(
+    'sub',   'google|orphan-' || current_setting('clyvora.test.orphan'),
+    'email', current_setting('clyvora.test.orphan_email')
+  ),
+  pg_catalog.now(),
+  pg_catalog.now(),
+  pg_catalog.now()
+);
+
 DO $owner_a_claims$
 DECLARE
   v_user_id text := current_setting('clyvora.test.owner_a');
@@ -153,6 +175,13 @@ BEGIN
     'member-a-' || v_member_a::text || '@example.test'
   )
   RETURNING id INTO v_employee_a;
+  INSERT INTO public.employees (
+    organization_id, employee_number, user_id, department_id, first_name, last_name, work_email
+  )
+  VALUES (
+    v_org_a, 'TEST-A-002', v_owner_a, v_department_a, 'Owner', 'Alpha',
+    'owner-a-' || v_owner_a::text || '@example.test'
+  );
   INSERT INTO public.employees (
     organization_id, employee_number, user_id, department_id, first_name, last_name, work_email
   )
@@ -739,19 +768,28 @@ $member_claims$;
 SET LOCAL ROLE authenticated;
 
 SELECT extensions.ok(
-  public.has_organization_permission(
+  NOT public.has_organization_permission(
     current_setting('clyvora.test.org_a')::uuid, 'employees:read'
+  )
+  AND public.has_organization_permission(
+    current_setting('clyvora.test.org_a')::uuid, 'departments:read'
   )
   AND NOT public.has_organization_permission(
     current_setting('clyvora.test.org_a')::uuid, 'employees:manage'
   ),
-  'Member permissions allow employee reads but not management'
+  'Member permissions retain departments:read and exclude org-wide employee reads and management'
 );
 SELECT extensions.is(
   (SELECT pg_catalog.count(*) FROM public.employees
    WHERE organization_id = current_setting('clyvora.test.org_a')::uuid),
   1::bigint,
-  'A member can read employee records in their organization'
+  'A member can read only their own linked employee record in their organization'
+);
+SELECT extensions.is(
+  (SELECT id FROM public.employees
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid),
+  current_setting('clyvora.test.employee_a')::uuid,
+  'The visible employee row for a member is strictly their own record'
 );
 SELECT extensions.is(
   (SELECT pg_catalog.count(*) FROM public.employees
@@ -931,6 +969,61 @@ SELECT extensions.is(
   (SELECT pg_catalog.count(*) FROM deleted),
   0::bigint,
   'A member cannot delete tasks without task-management permission'
+);
+SELECT extensions.lives_ok(
+  $$UPDATE public.tasks
+    SET status = 'in_progress',
+        description = 'Member progress update'
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  'A non-viewer member can update status and description on their assigned task'
+);
+SELECT extensions.throws_ok(
+  $$UPDATE public.tasks
+    SET status = 'cancelled'
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  '42501'::char(5),
+  NULL::text,
+  'A member cannot cancel their assigned task'
+);
+SELECT extensions.throws_ok(
+  $$UPDATE public.tasks
+    SET title = 'Tampered title'
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  '42501'::char(5),
+  NULL::text,
+  'A member cannot change the title of their assigned task'
+);
+SELECT extensions.throws_ok(
+  $$UPDATE public.tasks
+    SET priority = 'urgent'
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  '42501'::char(5),
+  NULL::text,
+  'A member cannot change the priority of their assigned task'
+);
+SELECT extensions.throws_ok(
+  $$UPDATE public.tasks
+    SET position = 99
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  '42501'::char(5),
+  NULL::text,
+  'A member cannot change the position of their assigned task'
+);
+SELECT extensions.throws_ok(
+  $$UPDATE public.tasks
+    SET due_at = pg_catalog.now() + interval '30 days'
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  '42501'::char(5),
+  NULL::text,
+  'A member cannot change the due date of their assigned task'
+);
+SELECT extensions.throws_ok(
+  $$UPDATE public.tasks
+    SET parent_task_id = current_setting('clyvora.test.task_root')::uuid
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  '42501'::char(5),
+  NULL::text,
+  'A member cannot change parent_task_id on their assigned task'
 );
 SELECT extensions.is(
   (SELECT pg_catalog.count(*) FROM public.organization_memberships
@@ -2011,6 +2104,84 @@ SELECT extensions.is(
   'The Manager assignment is removed from the organization scope'
 );
 
+SELECT extensions.lives_ok(
+  $$SELECT public.set_organization_member_role(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.member_a')::uuid,
+      'manager'
+    )$$,
+  'Re-assign Manager role before testing demotion cleanup'
+);
+INSERT INTO public.department_management_assignments (
+  organization_id, department_id, user_id, assigned_by
+)
+VALUES (
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.department_a')::uuid,
+  current_setting('clyvora.test.member_a')::uuid,
+  current_setting('clyvora.test.owner_a')::uuid
+);
+SELECT extensions.lives_ok(
+  $$SELECT public.set_organization_member_role(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.member_a')::uuid,
+      'member'
+    )$$,
+  'Owner can demote a Manager to member'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM public.department_management_assignments
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND user_id = current_setting('clyvora.test.member_a')::uuid),
+  0::bigint,
+  'Demoting a Manager automatically removes department management assignments'
+);
+SELECT extensions.is(
+  (SELECT project_role FROM public.project_memberships
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND project_id = current_setting('clyvora.test.project_phase6')::uuid
+     AND user_id = current_setting('clyvora.test.member_a')::uuid),
+  'contributor'::text,
+  'Demoting an organization member preserves their project role'
+);
+SELECT extensions.lives_ok(
+  $$SELECT public.set_organization_member_role(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.admin_a')::uuid,
+      'team_leader'
+    )$$,
+  'Assign team_leader org role before testing project_role preservation'
+);
+UPDATE public.project_memberships
+SET project_role = 'team_leader'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.admin_a')::uuid;
+SELECT extensions.lives_ok(
+  $$SELECT public.set_organization_member_role(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.admin_a')::uuid,
+      'member'
+    )$$,
+  'Owner can demote a Team Leader to member'
+);
+SELECT extensions.is(
+  (SELECT project_role FROM public.project_memberships
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND project_id = current_setting('clyvora.test.project_source')::uuid
+     AND user_id = current_setting('clyvora.test.admin_a')::uuid),
+  'team_leader'::text,
+  'Demoting a Team Leader preserves independent project_role including team_leader'
+);
+SELECT extensions.lives_ok(
+  $$SELECT public.set_organization_member_role(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.admin_a')::uuid,
+      'admin'
+    )$$,
+  'Restore admin role on admin_a for subsequent tests'
+);
+
 SELECT extensions.ok(
   (SELECT relrowsecurity
    FROM pg_catalog.pg_class
@@ -2033,14 +2204,59 @@ SELECT extensions.ok(
   'Authenticated clients cannot write invitation rows or read token hashes'
 );
 SELECT extensions.ok(
-  pg_catalog.has_function_privilege(
+  NOT pg_catalog.has_function_privilege(
     'authenticated',
-    'public.create_organization_invitation(uuid, text, text, text)',
+    'public.create_organization_invitation(uuid, text, text, text, uuid)',
+    'EXECUTE'
+  )
+  AND NOT pg_catalog.has_function_privilege(
+    'authenticated',
+    'public.mark_organization_invitation_existing_account(uuid, uuid)',
+    'EXECUTE'
+  )
+  AND pg_catalog.has_function_privilege(
+    'service_role',
+    'public.create_organization_invitation(uuid, text, text, text, uuid)',
+    'EXECUTE'
+  )
+  AND pg_catalog.has_function_privilege(
+    'service_role',
+    'public.mark_organization_invitation_existing_account(uuid, uuid)',
+    'EXECUTE'
+  )
+  AND pg_catalog.has_function_privilege(
+    'authenticated',
+    'public.revoke_organization_invitation(uuid, uuid)',
+    'EXECUTE'
+  )
+  AND pg_catalog.has_function_privilege(
+    'authenticated',
+    'public.get_organization_invitation(text)',
+    'EXECUTE'
+  )
+  AND pg_catalog.has_function_privilege(
+    'authenticated',
+    'public.accept_organization_invitation(text)',
     'EXECUTE'
   )
   AND NOT pg_catalog.has_function_privilege(
     'anon',
-    'public.create_organization_invitation(uuid, text, text, text)',
+    'public.create_organization_invitation(uuid, text, text, text, uuid)',
+    'EXECUTE'
+  )
+  AND NOT pg_catalog.has_function_privilege(
+    'anon',
+    'public.mark_organization_invitation_existing_account(uuid, uuid)',
+    'EXECUTE'
+  )
+  AND NOT pg_catalog.has_function_privilege(
+    'anon',
+    'public.revoke_organization_invitation(uuid, uuid)',
+    'EXECUTE'
+  )
+  AND NOT pg_catalog.has_function_privilege(
+    'anon',
+    'public.get_organization_invitation(text)',
     'EXECUTE'
   )
   AND NOT pg_catalog.has_function_privilege(
@@ -2048,7 +2264,7 @@ SELECT extensions.ok(
     'public.accept_organization_invitation(text)',
     'EXECUTE'
   ),
-  'Invitation RPCs are restricted to authenticated users'
+  'Invitation creation and existing-account helpers are restricted to service_role while inspection, acceptance, and revocation remain authenticated-only'
 );
 
 SELECT pg_catalog.set_config(
@@ -2056,6 +2272,8 @@ SELECT pg_catalog.set_config(
   pg_catalog.repeat('a', 64),
   true
 );
+RESET ROLE;
+SET LOCAL ROLE service_role;
 SELECT pg_catalog.set_config(
   'clyvora.test.invitation_id',
   (
@@ -2072,11 +2290,26 @@ SELECT pg_catalog.set_config(
           'sha256'
         ),
         'hex'
-      )
+      ),
+      current_setting('clyvora.test.owner_a')::uuid
     ) AS invitation
   ),
   true
 );
+RESET ROLE;
+DO $owner_a_read_invite_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$owner_a_read_invite_claims$;
+SET LOCAL ROLE authenticated;
 SELECT extensions.is(
   (SELECT pg_catalog.count(*)
    FROM public.organization_invitations
@@ -2094,12 +2327,15 @@ SELECT extensions.is(
   'Creating an invitation does not grant organization membership before acceptance'
 );
 
+RESET ROLE;
+SET LOCAL ROLE service_role;
 SELECT extensions.throws_ok(
   $$SELECT * FROM public.create_organization_invitation(
       current_setting('clyvora.test.org_a')::uuid,
       'blocked-owner@example.test',
       'owner',
-      pg_catalog.repeat('c', 64)
+      pg_catalog.repeat('c', 64),
+      current_setting('clyvora.test.owner_a')::uuid
     )$$,
   '22023'::char(5),
   NULL::text,
@@ -2110,33 +2346,21 @@ SELECT extensions.throws_ok(
       current_setting('clyvora.test.org_a')::uuid,
       current_setting('clyvora.test.owner_a_email'),
       'member',
-      pg_catalog.repeat('d', 64)
+      pg_catalog.repeat('d', 64),
+      current_setting('clyvora.test.owner_a')::uuid
     )$$,
   '23505'::char(5),
   NULL::text,
   'An organization member cannot receive a duplicate invitation'
 );
 
-RESET ROLE;
-DO $admin_invitation_claims$
-DECLARE
-  v_user_id text := current_setting('clyvora.test.admin_a');
-BEGIN
-  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
-  PERFORM set_config(
-    'request.jwt.claims',
-    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
-    true
-  );
-END;
-$admin_invitation_claims$;
-SET LOCAL ROLE authenticated;
 SELECT extensions.throws_ok(
   $$SELECT * FROM public.create_organization_invitation(
       current_setting('clyvora.test.org_a')::uuid,
       'admin-cannot-invite@example.test',
       'member',
-      pg_catalog.repeat('e', 64)
+      pg_catalog.repeat('e', 64),
+      current_setting('clyvora.test.admin_a')::uuid
     )$$,
   '42501'::char(5),
   NULL::text,
@@ -2238,7 +2462,245 @@ SELECT extensions.throws_ok(
   'An accepted invitation cannot be replayed'
 );
 
+-- ── OAuth / password-setup account-state tests ───────────────────────────────
+-- These four blocks exercise the corrected requires_password_setup logic from
+-- migration 20261210120300. All four account states must behave correctly:
+--   1. New invitee       (no row in auth.users)                     → true
+--   2. Password account  (encrypted_password <> '')                  → false
+--   3. OAuth account     (non-email identity, no password)           → false  ← was broken
+--   4. Email stub        (email identity only, encrypted_password='')→ true
+
+-- State 3 — OAuth account (the previously failing case).
+-- The orphan user already has a Google identity row (inserted after $create_users$).
+-- Its invitation was just accepted above; create a fresh one to test the flag value
+-- at creation time for a *different* OAuth user so we do not reuse the accepted token.
 RESET ROLE;
+DO $oauth_account_setup$
+DECLARE
+  v_oauth_user uuid := gen_random_uuid();
+  v_now timestamptz := pg_catalog.now();
+BEGIN
+  -- Insert an OAuth user: no encrypted_password, confirmed email, Google identity.
+  INSERT INTO auth.users (
+    id, aud, role, email, encrypted_password, email_confirmed_at,
+    raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+  )
+  VALUES (
+    v_oauth_user, 'authenticated', 'authenticated',
+    'oauth-invite@example.test', '',
+    v_now,
+    '{"provider":"google","providers":["google"]}'::jsonb,
+    '{}'::jsonb,
+    v_now, v_now
+  );
+  INSERT INTO auth.identities (
+    id, user_id, provider_id, provider, identity_data,
+    created_at, updated_at, last_sign_in_at
+  )
+  VALUES (
+    gen_random_uuid(),
+    v_oauth_user,
+    'google|oauth-invite',
+    'google',
+    pg_catalog.jsonb_build_object(
+      'sub',   'google|oauth-invite',
+      'email', 'oauth-invite@example.test'
+    ),
+    v_now, v_now, v_now
+  );
+  PERFORM set_config('clyvora.test.oauth_user', v_oauth_user::text, true);
+END;
+$oauth_account_setup$;
+
+-- State 2 — Password-based existing account.
+DO $password_account_setup$
+DECLARE
+  v_pw_user uuid := gen_random_uuid();
+  v_now timestamptz := pg_catalog.now();
+BEGIN
+  INSERT INTO auth.users (
+    id, aud, role, email, encrypted_password, email_confirmed_at,
+    raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+  )
+  VALUES (
+    v_pw_user, 'authenticated', 'authenticated',
+    'pw-invite@example.test', 'stored-password-hash',
+    v_now,
+    '{"provider":"email","providers":["email"]}'::jsonb,
+    '{}'::jsonb,
+    v_now, v_now
+  );
+  PERFORM set_config('clyvora.test.pw_user', v_pw_user::text, true);
+END;
+$password_account_setup$;
+
+-- State 4 — Email-only stub (simulates inviteUserByEmail stub, no OAuth identity).
+DO $stub_account_setup$
+DECLARE
+  v_stub2_user uuid := gen_random_uuid();
+  v_now timestamptz := pg_catalog.now();
+BEGIN
+  INSERT INTO auth.users (
+    id, aud, role, email, encrypted_password, email_confirmed_at,
+    raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+  )
+  VALUES (
+    v_stub2_user, 'authenticated', 'authenticated',
+    'stub2-invite@example.test', '',
+    v_now,
+    '{"provider":"email","providers":["email"]}'::jsonb,
+    '{}'::jsonb,
+    v_now, v_now
+  );
+  PERFORM set_config('clyvora.test.stub2_user', v_stub2_user::text, true);
+END;
+$stub_account_setup$;
+
+SET LOCAL ROLE service_role;
+
+-- State 1: New invitee — no auth.users row exists at invitation time.
+-- create_organization_invitation returns (invitation_id, invitation_expires_at).
+-- requires_password_setup is written to the table row; read it back using the
+-- returned invitation_id. These assertions run as service_role, which can read
+-- all columns including requires_password_setup (excluded from authenticated grants).
+SELECT pg_catalog.set_config(
+  'clyvora.test.acct_state_new_token',
+  pg_catalog.repeat('n', 64),
+  true
+);
+SELECT pg_catalog.set_config(
+  'clyvora.test.acct_state_new_id',
+  (SELECT invitation.invitation_id::text
+   FROM public.create_organization_invitation(
+     current_setting('clyvora.test.org_a')::uuid,
+     'brand-new-invitee@example.test',
+     'member',
+     pg_catalog.encode(
+       extensions.digest(
+         pg_catalog.convert_to(
+           current_setting('clyvora.test.acct_state_new_token'), 'UTF8'
+         ),
+         'sha256'
+       ),
+       'hex'
+     ),
+     current_setting('clyvora.test.owner_a')::uuid
+   ) AS invitation),
+  true
+);
+SELECT extensions.is(
+  (SELECT requires_password_setup
+   FROM public.organization_invitations
+   WHERE id = current_setting('clyvora.test.acct_state_new_id')::uuid),
+  true,
+  'State 1: a brand-new invitee with no auth.users row requires password setup'
+);
+
+-- State 2: Existing password account.
+SELECT pg_catalog.set_config(
+  'clyvora.test.acct_state_pw_token',
+  pg_catalog.repeat('p', 64),
+  true
+);
+SELECT pg_catalog.set_config(
+  'clyvora.test.acct_state_pw_id',
+  (SELECT invitation.invitation_id::text
+   FROM public.create_organization_invitation(
+     current_setting('clyvora.test.org_a')::uuid,
+     'pw-invite@example.test',
+     'member',
+     pg_catalog.encode(
+       extensions.digest(
+         pg_catalog.convert_to(
+           current_setting('clyvora.test.acct_state_pw_token'), 'UTF8'
+         ),
+         'sha256'
+       ),
+       'hex'
+     ),
+     current_setting('clyvora.test.owner_a')::uuid
+   ) AS invitation),
+  true
+);
+SELECT extensions.is(
+  (SELECT requires_password_setup
+   FROM public.organization_invitations
+   WHERE id = current_setting('clyvora.test.acct_state_pw_id')::uuid),
+  false,
+  'State 2: an existing password-based account does not require password setup'
+);
+
+-- State 3: Existing OAuth account (non-email identity, no password).
+SELECT pg_catalog.set_config(
+  'clyvora.test.acct_state_oauth_token',
+  pg_catalog.repeat('o', 64),
+  true
+);
+SELECT pg_catalog.set_config(
+  'clyvora.test.acct_state_oauth_id',
+  (SELECT invitation.invitation_id::text
+   FROM public.create_organization_invitation(
+     current_setting('clyvora.test.org_a')::uuid,
+     'oauth-invite@example.test',
+     'member',
+     pg_catalog.encode(
+       extensions.digest(
+         pg_catalog.convert_to(
+           current_setting('clyvora.test.acct_state_oauth_token'), 'UTF8'
+         ),
+         'sha256'
+       ),
+       'hex'
+     ),
+     current_setting('clyvora.test.owner_a')::uuid
+   ) AS invitation),
+  true
+);
+SELECT extensions.is(
+  (SELECT requires_password_setup
+   FROM public.organization_invitations
+   WHERE id = current_setting('clyvora.test.acct_state_oauth_id')::uuid),
+  false,
+  'State 3: an existing OAuth account without a password does not require password setup'
+);
+
+-- State 4: Email-only stub (no OAuth identity, no password).
+SELECT pg_catalog.set_config(
+  'clyvora.test.acct_state_stub_token',
+  pg_catalog.repeat('s', 64),
+  true
+);
+SELECT pg_catalog.set_config(
+  'clyvora.test.acct_state_stub_id',
+  (SELECT invitation.invitation_id::text
+   FROM public.create_organization_invitation(
+     current_setting('clyvora.test.org_a')::uuid,
+     'stub2-invite@example.test',
+     'member',
+     pg_catalog.encode(
+       extensions.digest(
+         pg_catalog.convert_to(
+           current_setting('clyvora.test.acct_state_stub_token'), 'UTF8'
+         ),
+         'sha256'
+       ),
+       'hex'
+     ),
+     current_setting('clyvora.test.owner_a')::uuid
+   ) AS invitation),
+  true
+);
+SELECT extensions.is(
+  (SELECT requires_password_setup
+   FROM public.organization_invitations
+   WHERE id = current_setting('clyvora.test.acct_state_stub_id')::uuid),
+  true,
+  'State 4: an email-only stub account without a password or OAuth identity requires password setup'
+);
+
+RESET ROLE;
+-- ── End account-state tests ──────────────────────────────────────────────────
+
 DO $owner_a_password_invitation_claims$
 DECLARE
   v_user_id text := current_setting('clyvora.test.owner_a');
@@ -2259,6 +2721,8 @@ SELECT pg_catalog.set_config(
   pg_catalog.repeat('b', 64),
   true
 );
+RESET ROLE;
+SET LOCAL ROLE service_role;
 SELECT pg_catalog.set_config(
   'clyvora.test.password_invitation_id',
   (
@@ -2275,7 +2739,8 @@ SELECT pg_catalog.set_config(
           'sha256'
         ),
         'hex'
-      )
+      ),
+      current_setting('clyvora.test.owner_a')::uuid
     ) AS invitation
   ),
   true
@@ -2369,6 +2834,8 @@ SELECT pg_catalog.set_config(
   pg_catalog.repeat('f', 64),
   true
 );
+RESET ROLE;
+SET LOCAL ROLE service_role;
 SELECT pg_catalog.set_config(
   'clyvora.test.revoked_invitation_id',
   (
@@ -2385,11 +2852,26 @@ SELECT pg_catalog.set_config(
           'sha256'
         ),
         'hex'
-      )
+      ),
+      current_setting('clyvora.test.owner_a')::uuid
     ) AS invitation
   ),
   true
 );
+RESET ROLE;
+DO $owner_a_revoke_exec_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$owner_a_revoke_exec_claims$;
+SET LOCAL ROLE authenticated;
 SELECT extensions.lives_ok(
   $$SELECT public.revoke_organization_invitation(
       current_setting('clyvora.test.org_a')::uuid,
@@ -2434,6 +2916,365 @@ SELECT extensions.is(
    WHERE organization_id = current_setting('clyvora.test.org_a')::uuid),
   0::bigint,
   'An owner of another organization cannot list tenant invitations'
+);
+
+-- Regression tests for Stage 2 security hardening:
+-- A. Structural checks for new trigger and hardened SECURITY DEFINER functions.
+RESET ROLE;
+SELECT extensions.ok(
+  EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_trigger AS trg
+    JOIN pg_catalog.pg_class AS relation
+      ON relation.oid = trg.tgrelid
+    JOIN pg_catalog.pg_namespace AS namespace
+      ON namespace.oid = relation.relnamespace
+    WHERE namespace.nspname = 'public'
+      AND relation.relname = 'tasks'
+      AND trg.tgname = 'tasks_enforce_update_scope'
+      AND NOT trg.tgisinternal
+      AND trg.tgenabled = 'O'
+  ),
+  'The tasks_enforce_update_scope trigger is enabled on public.tasks'
+);
+SELECT extensions.ok(
+  (
+    SELECT pg_catalog.count(*) = 5
+      AND pg_catalog.bool_and(
+        COALESCE(pg_catalog.array_to_string(p.proconfig, ','), '') LIKE '%search_path=""%'
+      )
+    FROM pg_catalog.pg_proc AS p
+    JOIN pg_catalog.pg_namespace AS namespace
+      ON namespace.oid = p.pronamespace
+    WHERE namespace.nspname = 'public'
+      AND p.prosecdef
+      AND p.proname = ANY (ARRAY[
+        'create_organization_invitation',
+        'mark_organization_invitation_existing_account',
+        'revoke_organization_invitation',
+        'get_organization_invitation',
+        'accept_organization_invitation'
+      ])
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_proc AS p
+    JOIN pg_catalog.pg_namespace AS namespace
+      ON namespace.oid = p.pronamespace
+    WHERE namespace.nspname = 'public'
+      AND NOT p.prosecdef
+      AND p.proname = 'enforce_task_update_scope'
+      AND COALESCE(pg_catalog.array_to_string(p.proconfig, ','), '') LIKE '%search_path=""%'
+  ),
+  'Hardened trigger and invitation SECURITY DEFINER functions pin empty search_path'
+);
+
+-- B. Manager task cancellation and member block on reopening cancelled tasks.
+DO $admin_cancel_task_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.admin_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$admin_cancel_task_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.lives_ok(
+  $$UPDATE public.tasks
+    SET status = 'cancelled', priority = 'high'
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  'A task manager can cancel and update protected fields on tasks'
+);
+RESET ROLE;
+DO $member_cancelled_task_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$member_cancelled_task_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.throws_ok(
+  $$UPDATE public.tasks
+    SET status = 'in_progress'
+    WHERE id = current_setting('clyvora.test.task_assigned')::uuid$$,
+  '42501'::char(5),
+  NULL::text,
+  'A member cannot reopen a cancelled task'
+);
+
+-- C. Revoked, expired, unconfirmed, and passwordless re-invitation edge cases.
+RESET ROLE;
+DO $revoked_unconfirmed_setup$
+DECLARE
+  v_revoked_user uuid := gen_random_uuid();
+  v_unconfirmed_user uuid := gen_random_uuid();
+  v_expired_user uuid := gen_random_uuid();
+  v_stub_user uuid := gen_random_uuid();
+  v_now timestamptz := pg_catalog.now();
+BEGIN
+  INSERT INTO auth.users (
+    id, aud, role, email, encrypted_password, email_confirmed_at,
+    raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+  )
+  VALUES
+    (v_revoked_user, 'authenticated', 'authenticated',
+      'revoked-invite@example.test', 'pw-hash', v_now,
+      '{"provider":"email","providers":["email"]}'::jsonb, '{}'::jsonb, v_now, v_now),
+    (v_unconfirmed_user, 'authenticated', 'authenticated',
+      'unconfirmed-invite@example.test', 'pw-hash', NULL,
+      '{"provider":"email","providers":["email"]}'::jsonb, '{}'::jsonb, v_now, v_now),
+    (v_expired_user, 'authenticated', 'authenticated',
+      'expired-invite@example.test', 'pw-hash', v_now,
+      '{"provider":"email","providers":["email"]}'::jsonb, '{}'::jsonb, v_now, v_now),
+    (v_stub_user, 'authenticated', 'authenticated',
+      'stub-reinvite@example.test', '', v_now,
+      '{"provider":"email","providers":["email"]}'::jsonb, '{}'::jsonb, v_now, v_now);
+
+  PERFORM set_config('clyvora.test.revoked_user', v_revoked_user::text, true);
+  PERFORM set_config('clyvora.test.unconfirmed_user', v_unconfirmed_user::text, true);
+  PERFORM set_config('clyvora.test.expired_user', v_expired_user::text, true);
+  PERFORM set_config('clyvora.test.stub_user', v_stub_user::text, true);
+END;
+$revoked_unconfirmed_setup$;
+
+SET LOCAL ROLE service_role;
+SELECT pg_catalog.set_config(
+  'clyvora.test.unconfirmed_token',
+  pg_catalog.repeat('1', 64),
+  true
+);
+SELECT * FROM public.create_organization_invitation(
+  current_setting('clyvora.test.org_a')::uuid,
+  'unconfirmed-invite@example.test',
+  'member',
+  pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(current_setting('clyvora.test.unconfirmed_token'), 'UTF8'),
+      'sha256'
+    ),
+    'hex'
+  ),
+  current_setting('clyvora.test.owner_a')::uuid
+);
+SELECT pg_catalog.set_config(
+  'clyvora.test.expired_token',
+  pg_catalog.repeat('2', 64),
+  true
+);
+SELECT pg_catalog.set_config(
+  'clyvora.test.expired_invitation_id',
+  (
+    SELECT invitation.invitation_id::text
+    FROM public.create_organization_invitation(
+      current_setting('clyvora.test.org_a')::uuid,
+      'expired-invite@example.test',
+      'member',
+      pg_catalog.encode(
+        extensions.digest(
+          pg_catalog.convert_to(current_setting('clyvora.test.expired_token'), 'UTF8'),
+          'sha256'
+        ),
+        'hex'
+      ),
+      current_setting('clyvora.test.owner_a')::uuid
+    ) AS invitation
+  ),
+  true
+);
+SELECT pg_catalog.set_config(
+  'clyvora.test.stub_token',
+  pg_catalog.repeat('3', 64),
+  true
+);
+SELECT pg_catalog.set_config(
+  'clyvora.test.stub_invitation_id',
+  (
+    SELECT invitation.invitation_id::text
+    FROM public.create_organization_invitation(
+      current_setting('clyvora.test.org_a')::uuid,
+      'stub-reinvite@example.test',
+      'member',
+      pg_catalog.encode(
+        extensions.digest(
+          pg_catalog.convert_to(current_setting('clyvora.test.stub_token'), 'UTF8'),
+          'sha256'
+        ),
+        'hex'
+      ),
+      current_setting('clyvora.test.owner_a')::uuid
+    ) AS invitation
+  ),
+  true
+);
+SELECT public.mark_organization_invitation_existing_account(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.stub_invitation_id')::uuid
+);
+RESET ROLE;
+UPDATE public.organization_invitations
+SET created_at = pg_catalog.now() - interval '8 days',
+    expires_at = pg_catalog.now() - interval '1 day'
+WHERE id = current_setting('clyvora.test.expired_invitation_id')::uuid;
+
+DO $revoked_invitee_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.revoked_user');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$revoked_invitee_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.throws_ok(
+  $$SELECT * FROM public.get_organization_invitation(
+      current_setting('clyvora.test.revoked_invitation_token')
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'A revoked invitation cannot be inspected'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.accept_organization_invitation(
+      current_setting('clyvora.test.revoked_invitation_token')
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'A revoked invitation cannot be accepted'
+);
+
+RESET ROLE;
+DO $unconfirmed_invitee_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.unconfirmed_user');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$unconfirmed_invitee_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.throws_ok(
+  $$SELECT * FROM public.get_organization_invitation(
+      current_setting('clyvora.test.unconfirmed_token')
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'An unconfirmed account cannot inspect an invitation'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.accept_organization_invitation(
+      current_setting('clyvora.test.unconfirmed_token')
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'An unconfirmed account cannot accept an invitation'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.create_organization('Unconfirmed Org', 'unconfirmed-org-test')$$,
+  '42501'::char(5),
+  NULL::text,
+  'An unconfirmed account cannot create an organization'
+);
+
+RESET ROLE;
+DO $expired_invitee_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.expired_user');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$expired_invitee_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.throws_ok(
+  $$SELECT * FROM public.get_organization_invitation(
+      current_setting('clyvora.test.expired_token')
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'An expired invitation cannot be inspected'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.accept_organization_invitation(
+      current_setting('clyvora.test.expired_token')
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'An expired invitation cannot be accepted'
+);
+
+RESET ROLE;
+DO $stub_invitee_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.stub_user');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$stub_invitee_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.is(
+  (SELECT requires_password_setup
+   FROM public.get_organization_invitation(
+     current_setting('clyvora.test.stub_token')
+   )),
+  true,
+  'A passwordless existing stub account still requires password setup after existing-account check'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.accept_organization_invitation(
+      current_setting('clyvora.test.stub_token')
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'A passwordless existing stub account cannot accept without setting a password'
+);
+
+-- D. Organization creation reserved slug and burst rate limiting.
+SELECT extensions.throws_ok(
+  $$SELECT public.create_organization('Reserved Admin Org', 'admin')$$,
+  '22023'::char(5),
+  NULL::text,
+  'Reserved organization slugs are rejected'
+);
+SELECT extensions.lives_ok(
+  $$SELECT public.create_organization('Rate Limit Org 1', 'rate-limit-org-1-' || pg_catalog.replace(gen_random_uuid()::text, '-', ''))$$,
+  'A verified account can create its first organization'
+);
+SELECT extensions.lives_ok(
+  $$SELECT public.create_organization('Rate Limit Org 2', 'rate-limit-org-2-' || pg_catalog.replace(gen_random_uuid()::text, '-', ''))$$,
+  'A verified account can create a second organization within the burst limit'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.create_organization('Rate Limit Org 3', 'rate-limit-org-3-' || pg_catalog.replace(gen_random_uuid()::text, '-', ''))$$,
+  '42501'::char(5),
+  NULL::text,
+  'Organization creation rejects exceeding the hourly rate limit'
 );
 
 SELECT * FROM extensions.finish();

@@ -154,15 +154,19 @@ Deno.serve(async (request) => {
       )
     }
 
+    const admin = createClient(supabaseUrl, serviceRoleKey, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    })
     const token = createToken()
     const tokenHash = await hashToken(token)
-    const { data: invitationRows, error: invitationError } = await caller.rpc(
+    const { data: invitationRows, error: invitationError } = await admin.rpc(
       'create_organization_invitation',
       {
         p_organization_id: organizationId,
         p_invited_email: email,
         p_role_key: roleKey,
         p_token_hash: tokenHash,
+        p_invited_by: userData.user.id,
       },
     )
     if (invitationError) {
@@ -199,16 +203,13 @@ Deno.serve(async (request) => {
 
     const acceptanceUrl = new URL('/accept-invitation', appUrl)
     acceptanceUrl.searchParams.set('token', token)
-    const admin = createClient(supabaseUrl, serviceRoleKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    })
     const { error: sendError } = await admin.auth.admin.inviteUserByEmail(
       email,
       { redirectTo: acceptanceUrl.toString() },
     )
 
     if (sendError && isExistingAccountError(sendError)) {
-      const { error: existingAccountError } = await caller.rpc(
+      const { error: existingAccountError } = await admin.rpc(
         'mark_organization_invitation_existing_account',
         {
           p_organization_id: organizationId,

@@ -59,6 +59,15 @@ If the email already belongs to a Supabase Auth account, Auth cannot send a seco
 
 For local development, Supabase's local SMTP capture is enabled in `config.jsonc`; inspect the message in the local email testing UI. The Edge Function uses `http://localhost:5173` as its local redirect default. Before deployment, configure the non-secret `APP_URL` Edge Function variable to the exact HTTPS application origin, allow that URL in Supabase Auth redirect settings, configure production Auth SMTP, and deploy the function. Do not put a service-role key in `src/.env.local`, any Vite variable, or frontend code.
 
+### Production Auth requirements
+
+Local development keeps `auth.email.enable_confirmations = false` and `minimum_password_length = 6` in `config.jsonc` for local Mailpit testing convenience only. Before any non-local or production deployment:
+
+- Enable email confirmation (`enable_confirmations = true`) so unverified accounts cannot satisfy `email_confirmed_at IS NOT NULL` checks during onboarding or invitation acceptance.
+- Enforce `minimum_password_length >= 8` and `password_requirements` (at minimum `letters_digits`) in Supabase Auth settings to match frontend Zod password rules.
+- Set `site_url` and `additional_redirect_urls` to exact HTTPS production origins, matching the Edge Function's `APP_URL` environment variable.
+- Keep `create_organization_invitation` and `mark_organization_invitation_existing_account` restricted to `service_role` (invoked only by `invite-organization-member` after verifying caller JWT and `memberships:manage`).
+
 ## Browser authentication and onboarding
 
 The React client uses Supabase email/password authentication. Auth state is restored on application load and observed through Supabase Auth events; the Supabase client keeps sessions persistent and refreshes tokens. Sign-up email links return to the current app origin. Local Auth redirects are allow-listed for Vite's `http://localhost:5173` and `http://127.0.0.1:5173` development origins. Update the Auth redirect allow-list for the deployed app domain before enabling hosted email confirmation. The Vite configuration loads the existing `src/.env.local` file, which should contain only the public `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` values. Never place a service-role key in the browser app.
