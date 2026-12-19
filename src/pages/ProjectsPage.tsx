@@ -10,14 +10,18 @@ import {
   CircleAlert,
   Plus,
   Search,
+  Trash2,
   UsersRound,
 } from 'lucide-react'
-import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
+import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { z } from 'zod'
 import { useAuth } from '../auth/useAuth'
 import { useOrganizationAccess } from '../auth/useOrganizationAccess'
 import {
+  canManageProjectTasks,
+  canManageProjectMemberships,
   canManageProject,
+  deleteProjectWithAttachments,
   hasProjectPermission,
   loadOrganizationProjectPeople,
   loadProjectProgress,
@@ -26,6 +30,7 @@ import {
   projectPriorities,
   projectSchema,
   projectStatuses,
+  setProjectMemberCommentPermission,
   type ProjectMemberRecord,
   type ProjectPerson,
   type ProjectPriority,
@@ -33,12 +38,19 @@ import {
   type ProjectRole,
 } from '../lib/projectManagement'
 import {
+  createTask,
   projectTaskSchema,
+  taskErrorMessage,
   taskStatusLabels,
   taskStatusValues,
   type ProjectTask,
   type TaskStatus,
 } from '../lib/taskManagement'
+import {
+  createTaskDetailPath,
+  getTaskIdFromSearch,
+} from '../lib/taskNavigation'
+import TaskDetailDrawer from './TaskDetailDrawer'
 import {
   loadDepartments,
   type DepartmentRecord,
@@ -560,7 +572,7 @@ export function ProjectFormPage() {
           const [membersResult, canManage] = await Promise.all([
             supabase
               .from('project_memberships')
-              .select('organization_id, project_id, user_id, project_role, created_at')
+              .select('organization_id, project_id, user_id, project_role, can_comment, created_at')
               .eq('organization_id', targetOrganizationId)
               .eq('project_id', targetProjectId),
             canManageProject(targetOrganizationId, targetProjectId),
@@ -868,6 +880,8 @@ export function ProjectFormPage() {
 
 export function ProjectDetailsPage() {
   const { projectId } = useParams()
+  const location = useLocation()
+  const navigate = useNavigate()
   const { session } = useAuth()
   const {
     organizations,
@@ -883,8 +897,11 @@ export function ProjectDetailsPage() {
     departments: DepartmentRecord[]
     progress: { progress: number; total_tasks: number; completed_tasks: number }
     canEdit: boolean
+    canManageTasks: boolean
+    canManageTeam: boolean
     canManageAll: boolean
     canManageOrganization: boolean
+    canReadTasks: boolean
     error: string | null
   } | null>(null)
   const [memberId, setMemberId] = useState('')
@@ -896,8 +913,14 @@ export function ProjectDetailsPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [archiveConfirmation, setArchiveConfirmation] = useState(false)
+  const [deleteConfirmation, setDeleteConfirmation] = useState(false)
   const [taskStatusFilter, setTaskStatusFilter] = useState<TaskStatus | 'all'>('all')
   const [taskPage, setTaskPage] = useState(0)
+  const openTaskId = getTaskIdFromSearch(location.search)
+  const [showCreateTask, setShowCreateTask] = useState(false)
+  const [newTaskTitle, setNewTaskTitle] = useState('')
+  const [taskCreateError, setTaskCreateError] = useState<string | null>(null)
+  const [taskCreateSaving, setTaskCreateSaving] = useState(false)
   const [taskState, setTaskState] = useState<{
     organizationId: string
     projectId: string
@@ -908,6 +931,24 @@ export function ProjectDetailsPage() {
     error: string | null
   } | null>(null)
 
+  function openTask(taskId: string) {
+    if (!projectId) return
+    const target = createTaskDetailPath(projectId, taskId)
+    if (target) navigate(target, { replace: true })
+  }
+
+  function closeTask() {
+    const search = new URLSearchParams(location.search)
+    search.delete('task')
+    navigate(
+      {
+        pathname: location.pathname,
+        search: search.toString() ? `?${search.toString()}` : '',
+      },
+      { replace: true },
+    )
+  }
+
   useEffect(() => {
     const organizationId = selectedOrganization?.id
     if (!organizationId || !projectId) return
@@ -915,7 +956,7 @@ export function ProjectDetailsPage() {
 
     async function load(targetOrganizationId: string, targetProjectId: string) {
       try {
-        const [projectResult, people, departments, progressMap, canManageAll, canManageOrganization] =
+        const [projectResult, people, departments, progressMap, canManageAll, canManageOrganization, canReadTasks] =
           await Promise.all([
             supabase
               .from('projects')
@@ -930,6 +971,7 @@ export function ProjectDetailsPage() {
             loadProjectProgress(targetOrganizationId),
             hasProjectPermission(targetOrganizationId, 'projects:manage'),
             hasProjectPermission(targetOrganizationId, 'memberships:manage'),
+            hasProjectPermission(targetOrganizationId, 'tasks:read'),
           ])
         if (projectResult.error) throw projectResult.error
         if (!projectResult.data) {
@@ -940,13 +982,17 @@ export function ProjectDetailsPage() {
 
         const { data: memberData, error: memberError } = await supabase
           .from('project_memberships')
-          .select('organization_id, project_id, user_id, project_role, created_at')
+          .select('organization_id, project_id, user_id, project_role, can_comment, created_at')
           .eq('organization_id', targetOrganizationId)
           .eq('project_id', targetProjectId)
           .order('created_at', { ascending: true })
         if (memberError) throw memberError
         const members = z.array(projectMemberSchema).parse(memberData ?? [])
-        const canEdit = await canManageProject(targetOrganizationId, targetProjectId)
+        const [canEdit, canManageTasks, canManageTeam] = await Promise.all([
+          canManageProject(targetOrganizationId, targetProjectId),
+          canManageProjectTasks(targetOrganizationId, targetProjectId),
+          canManageProjectMemberships(targetOrganizationId, targetProjectId),
+        ])
         const manager = members.find((member) => member.project_role === 'manager')
         const owner = members.find((member) => member.project_role === 'owner')
         const progress = progressMap.get(targetProjectId)
@@ -960,8 +1006,11 @@ export function ProjectDetailsPage() {
             departments,
             progress: progress ?? { progress: 0, total_tasks: 0, completed_tasks: 0 },
             canEdit,
+            canManageTasks,
+            canManageTeam,
             canManageAll,
             canManageOrganization,
+            canReadTasks,
             error: null,
           })
           setManagerChoice(manager?.user_id ?? '')
@@ -977,8 +1026,11 @@ export function ProjectDetailsPage() {
             departments: [],
             progress: { progress: 0, total_tasks: 0, completed_tasks: 0 },
             canEdit: false,
+            canManageTasks: false,
+            canManageTeam: false,
             canManageAll: false,
             canManageOrganization: false,
+            canReadTasks: false,
             error: projectErrorMessage(error),
           })
         }
@@ -1002,7 +1054,7 @@ export function ProjectDetailsPage() {
         let query = supabase
           .from('tasks')
           .select(
-            'id, title, status, priority, assignee_user_id, due_at, project_id, updated_at',
+            'id, title, status, priority, assignee_user_id, due_at, project_id, parent_task_id, updated_at',
             { count: 'exact' },
           )
           .eq('organization_id', targetOrganizationId)
@@ -1078,10 +1130,10 @@ export function ProjectDetailsPage() {
   const actorProjectRole = currentState?.members.find(
     (member) => member.user_id === session?.user.id,
   )?.project_role
-  const canManageTeam =
-    Boolean(currentState?.canManageAll) ||
-    Boolean(currentState?.canEdit) ||
-    actorProjectRole === 'team_leader'
+  const actorMembership = currentState?.members.find(
+    (member) => member.user_id === session?.user.id,
+  )
+  const canManageTeam = Boolean(currentState?.canManageTeam)
   const canAssignManager =
     Boolean(currentState?.canManageAll) || actorProjectRole === 'owner'
   const currentOwner = currentState?.members.find(
@@ -1100,6 +1152,8 @@ export function ProjectDetailsPage() {
   )
   const canAssignTeamLeader =
     currentState?.canManageAll || actorProjectRole === 'owner'
+  const canManageViewerComments =
+    actorProjectRole === 'owner' || actorProjectRole === 'manager'
 
   async function refreshProject(message?: string) {
     setErrorMessage(null)
@@ -1150,6 +1204,32 @@ export function ProjectDetailsPage() {
         return next
       })
       await refreshProject('Project role updated.')
+    } catch (error: unknown) {
+      setErrorMessage(projectErrorMessage(error))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  async function saveViewerCommentPermission(
+    userId: string,
+    canComment: boolean,
+  ) {
+    if (!currentState || !project) return
+    setIsSaving(true)
+    setErrorMessage(null)
+    try {
+      await setProjectMemberCommentPermission(
+        currentState.organizationId,
+        project.id,
+        userId,
+        canComment,
+      )
+      await refreshProject(
+        canComment
+          ? 'Viewer comment access enabled.'
+          : 'Viewer comment access disabled.',
+      )
     } catch (error: unknown) {
       setErrorMessage(projectErrorMessage(error))
     } finally {
@@ -1235,6 +1315,20 @@ export function ProjectDetailsPage() {
     }
   }
 
+  async function deleteCurrentProject() {
+    if (!currentState || !project) return
+    setIsSaving(true)
+    setErrorMessage(null)
+    try {
+      await deleteProjectWithAttachments(currentState.organizationId, project.id)
+      navigate('/app/projects', { replace: true })
+    } catch (error: unknown) {
+      setErrorMessage(projectErrorMessage(error))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
   if (organizationsLoading) return <ProjectLoading />
   if (!organizations.length) return <Navigate to="/onboarding" replace />
   if (!selectedOrganization) return <Navigate to="/organizations" replace />
@@ -1299,6 +1393,16 @@ export function ProjectDetailsPage() {
             >
               <Archive size={15} aria-hidden="true" />
               {project.status === 'archived' ? 'Restore' : 'Archive'}
+            </button>
+          )}
+          {showArchiveControl && (
+            <button
+              className="management-danger-button"
+              type="button"
+              onClick={() => setDeleteConfirmation(true)}
+            >
+              <Trash2 size={15} aria-hidden="true" />
+              Delete project
             </button>
           )}
         </div>
@@ -1443,8 +1547,62 @@ export function ProjectDetailsPage() {
               </select>
               <ChevronDown size={15} aria-hidden="true" />
             </label>
+            {currentState?.canManageTasks && (
+              <button
+                className="management-add-button primary-button"
+                type="button"
+                onClick={() => { setShowCreateTask(true); setTaskCreateError(null) }}
+              >
+                <Plus size={14} aria-hidden="true" /> Add task
+              </button>
+            )}
           </div>
         </div>
+
+        {/* Quick create task form */}
+        {showCreateTask && (
+          <form
+            className="task-quick-create"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              if (!currentState || !project || !newTaskTitle.trim()) return
+              setTaskCreateSaving(true)
+              setTaskCreateError(null)
+              try {
+                await createTask({
+                  organization_id: currentState.organizationId,
+                  project_id: project.id,
+                  title: newTaskTitle,
+                })
+                setNewTaskTitle('')
+                setShowCreateTask(false)
+                await refreshProject()
+              } catch (err: unknown) {
+                setTaskCreateError(taskErrorMessage(err))
+              } finally {
+                setTaskCreateSaving(false)
+              }
+            }}
+          >
+            <input
+              type="text"
+              placeholder="Task title…"
+              value={newTaskTitle}
+              maxLength={240}
+              onChange={(e) => setNewTaskTitle(e.target.value)}
+              autoFocus
+              aria-label="New task title"
+              required
+            />
+            <div className="task-quick-create-actions">
+              <button className="button-secondary" type="button" disabled={taskCreateSaving} onClick={() => { setShowCreateTask(false); setNewTaskTitle(''); setTaskCreateError(null) }}>Cancel</button>
+              <button className="primary-button management-add-button" type="submit" disabled={taskCreateSaving || !newTaskTitle.trim()}>
+                {taskCreateSaving ? 'Creating…' : 'Create task'}
+              </button>
+            </div>
+            {taskCreateError && <p className="task-create-error" role="alert">{taskCreateError}</p>}
+          </form>
+        )}
 
         {currentTaskState?.error ? (
           <ProjectError>{currentTaskState.error}</ProjectError>
@@ -1456,7 +1614,15 @@ export function ProjectDetailsPage() {
                   ? memberByUser.get(task.assignee_user_id)
                   : null
                 return (
-                  <article className="project-task-row" key={task.id}>
+                  <article
+                    className="project-task-row project-task-row-clickable"
+                    key={task.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Open task: ${task.title}`}
+                    onClick={() => openTask(task.id)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTask(task.id) } }}
+                  >
                     <div className="project-task-main">
                       <strong>{task.title}</strong>
                       <div className="project-task-badges">
@@ -1658,6 +1824,24 @@ export function ProjectDetailsPage() {
                         Remove
                       </button>
                     )}
+                  {member.project_role === 'viewer' &&
+                    canManageViewerComments && (
+                      <label className="project-comment-access">
+                        <input
+                          type="checkbox"
+                          checked={member.can_comment}
+                          disabled={isSaving}
+                          aria-label={`Allow comments for ${person ? personLabel(person) : member.user_id}`}
+                          onChange={(event) =>
+                            void saveViewerCommentPermission(
+                              member.user_id,
+                              event.target.checked,
+                            )
+                          }
+                        />
+                        <span>Allow comments</span>
+                      </label>
+                    )}
                 </div>
               )
             })}
@@ -1699,6 +1883,58 @@ export function ProjectDetailsPage() {
             </div>
           </section>
         </div>
+      )}
+
+      {deleteConfirmation && (
+        <div className="project-dialog-backdrop" role="presentation">
+          <section className="project-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-project-title">
+            <span className="project-dialog-icon"><Trash2 size={19} /></span>
+            <h2 id="delete-project-title">Delete this project?</h2>
+            <p>
+              This permanently deletes the project, its tasks, comments, and task attachments.
+              Attachment files are removed from private storage before the project is deleted.
+            </p>
+            <div className="management-form-actions">
+              <button className="button-secondary" type="button" disabled={isSaving} onClick={() => setDeleteConfirmation(false)}>Cancel</button>
+              <button
+                className="management-danger-button"
+                type="button"
+                disabled={isSaving}
+                onClick={() => void deleteCurrentProject()}
+              >
+                {isSaving ? 'Deleting…' : 'Delete project'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Task detail drawer */}
+      {openTaskId && currentState && (
+        <TaskDetailDrawer
+          key={openTaskId}
+          organizationId={currentState.organizationId}
+          projectId={project.id}
+          taskId={openTaskId}
+          allProjectTasks={currentTaskState?.tasks ?? []}
+          people={currentState.people}
+          canManage={Boolean(currentState.canManageTasks)}
+          canComment={
+            Boolean(
+              currentState.canReadTasks &&
+                (currentState.canManageTasks ||
+                  (actorProjectRole !== undefined &&
+                    actorProjectRole !== 'viewer') ||
+                  (actorMembership?.project_role === 'viewer' &&
+                    actorMembership.can_comment)))
+          }
+          isViewer={actorProjectRole === 'viewer'}
+          isAssignee={
+            (currentTaskState?.tasks ?? []).find((t) => t.id === openTaskId)?.assignee_user_id === session?.user.id
+          }
+          onClose={closeTask}
+          onMutated={() => void refreshProject()}
+        />
       )}
     </main>
   )

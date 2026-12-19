@@ -1,15 +1,17 @@
 import { z } from 'zod'
 import { supabase } from './supabase'
+import { employmentStatuses } from './employeeTypes'
+
+export { employmentStatuses } from './employeeTypes'
+export type { EmploymentStatus } from './employeeTypes'
 
 const pageSize = 500
-
-export const employmentStatuses = ['active', 'on_leave', 'terminated'] as const
-export type EmploymentStatus = (typeof employmentStatuses)[number]
 
 const employeeSchema = z.object({
   id: z.string().uuid(),
   organization_id: z.string().uuid(),
   employee_number: z.string(),
+  user_id: z.string().uuid().nullable(),
   department_id: z.string().uuid().nullable(),
   manager_employee_id: z.string().uuid().nullable(),
   first_name: z.string(),
@@ -44,10 +46,21 @@ export function getManagementErrorMessage(error: unknown) {
     : 'The request could not be completed. Please try again.'
 }
 
+export class UnexpectedOrganizationPermissionResponseError extends Error {
+  readonly responseType: string
+
+  constructor(responseType: string) {
+    super('The organization permission response was invalid.')
+    this.name = 'UnexpectedOrganizationPermissionResponseError'
+    this.responseType = responseType
+  }
+}
+
 export async function hasOrganizationPermission(
   organizationId: string,
   permissionKey:
     | 'employees:manage'
+    | 'employees:manage_assigned'
     | 'departments:manage'
     | 'memberships:manage',
 ) {
@@ -61,7 +74,9 @@ export async function hasOrganizationPermission(
 
   if (error) throw error
   if (typeof data !== 'boolean') {
-    throw new Error('The organization permission response was invalid.')
+    const responseType =
+      data === null ? 'null' : Array.isArray(data) ? 'array' : typeof data
+    throw new UnexpectedOrganizationPermissionResponseError(responseType)
   }
   return data
 }
@@ -76,11 +91,12 @@ export async function loadEmployees(
     let query = supabase
       .from('employees')
       .select(
-        'id, organization_id, employee_number, department_id, manager_employee_id, first_name, last_name, work_email, employment_status, hired_on, created_at, updated_at',
+        'id, organization_id, employee_number, user_id, department_id, manager_employee_id, first_name, last_name, work_email, employment_status, hired_on, created_at, updated_at',
       )
       .eq('organization_id', organizationId)
       .order('last_name', { ascending: true })
       .order('first_name', { ascending: true })
+      .order('id', { ascending: true })
     if (departmentId) query = query.eq('department_id', departmentId)
     const { data, error } = await query.range(from, from + pageSize - 1)
 

@@ -1,20 +1,33 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowRight,
   Check,
+  CheckCircle2,
   Clipboard,
+  KeyRound,
   Mail,
   ShieldCheck,
   TriangleAlert,
   UsersRound,
 } from 'lucide-react'
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import type { ReactNode } from 'react'
 import { z } from 'zod'
 import { useAuth } from '../auth/useAuth'
 import { useOrganizationAccess } from '../auth/useOrganizationAccess'
 import { supabase } from '../lib/supabase'
 import { hasOrganizationPermission } from '../lib/organizationManagement'
+import {
+  acceptInvitationWithAuthenticatedUser,
+  createInvitationSignupInput,
+  createInvitationAcceptancePath,
+  createAuthPath,
+  getDisplayedInvitationStatus,
+  getInvitationToken,
+  invitationRequestErrorMessage,
+  invitationSignupSchema,
+  isPendingSignupSessionReady,
+} from '../lib/invitationRegistration'
 
 const inviteRoles = ['admin', 'manager', 'team_leader', 'member'] as const
 const inviteSchema = z.object({
@@ -59,6 +72,26 @@ function messageFrom(error: unknown) {
   return error instanceof Error
     ? error.message
     : 'The invitation request could not be completed.'
+}
+
+function invitationMessageFrom(error: unknown) {
+  const message = messageFrom(error)
+  if (/already been accepted|already used/i.test(message)) {
+    return 'This invitation has already been accepted.'
+  }
+  if (/revoked/i.test(message)) {
+    return 'This invitation was revoked by the organization.'
+  }
+  if (/expired/i.test(message)) {
+    return 'This invitation has expired. Ask the organization owner for a new invitation.'
+  }
+  if (/invalid|unavailable/i.test(message)) {
+    return 'This invitation link is invalid or unavailable. Ask the organization owner for a new invitation.'
+  }
+  if (/email.*match|invited email|account/i.test(message)) {
+    return 'Sign in with the confirmed email address that received this invitation.'
+  }
+  return message
 }
 
 function roleLabel(roleKey: string) {
@@ -109,6 +142,13 @@ export function OrganizationInvitationsPage() {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [acceptanceUrl, setAcceptanceUrl] = useState<string | null>(null)
+
+  function displayedInvitationStatus(invitation: Invitation) {
+    return getDisplayedInvitationStatus(
+      invitation.status,
+      invitation.expires_at,
+    )
+  }
 
   useEffect(() => {
     let active = true
@@ -229,7 +269,7 @@ export function OrganizationInvitationsPage() {
       setAcceptanceUrl(response.data.acceptance_url ?? null)
       await reloadInvitations()
     } catch (sendError: unknown) {
-      setError(messageFrom(sendError))
+      setError(await invitationRequestErrorMessage(sendError))
     } finally {
       setIsSubmitting(false)
     }
@@ -330,6 +370,8 @@ export function OrganizationInvitationsPage() {
         <p className="management-form-note">
           Invitations expire after seven days. Owner cannot be assigned through an
           invitation. Project roles are assigned separately on each project.
+          Create a matching employee record with this work email before the invitee
+          accepts; acceptance is blocked until that record exists.
         </p>
         <form className="management-form invitation-form" onSubmit={(event) => void sendInvitation(event)}>
           <div className="management-form-grid">
@@ -379,9 +421,9 @@ export function OrganizationInvitationsPage() {
         {acceptanceUrl && (
           <div className="invitation-link-callout">
             <p>
-              This email already has a CLYVORA account, so no email was sent.
-              Share this one-time link only with the invited person. Acceptance
-              requires signing in with the invited email.
+              Email delivery is unavailable. The invitation remains active;
+              share this one-time link only with the invited person. Account
+              creation and acceptance still require the invited email address.
             </p>
             <div className="invitation-link-control">
               <input
@@ -414,37 +456,44 @@ export function OrganizationInvitationsPage() {
         {invitations.length ? (
           <div className="invitation-list">
             {invitations.map((invitation) => (
-              <article className="invitation-row" key={invitation.id}>
-                <span className="management-avatar">
-                  <UsersRound size={17} aria-hidden="true" />
-                </span>
-                <div className="invitation-row-copy">
-                  <strong>{invitation.invited_email}</strong>
-                  <span>
-                    {roleLabel(invitation.role_key)} · Created {dateLabel(invitation.created_at)}
-                  </span>
-                  <small>
-                    {invitation.status === 'accepted'
-                      ? `Accepted ${invitation.accepted_at ? dateLabel(invitation.accepted_at) : ''}`
-                      : invitation.status === 'pending'
-                        ? `Expires ${dateLabel(invitation.expires_at)}`
-                        : roleLabel(invitation.status)}
-                  </small>
-                </div>
-                <span className={`invitation-status invitation-status-${invitation.status}`}>
-                  {roleLabel(invitation.status)}
-                </span>
-                {invitation.status === 'pending' && (
-                  <button
-                    className="project-member-remove"
-                    type="button"
-                    disabled={isSubmitting}
-                    onClick={() => void revokeInvitation(invitation.id)}
-                  >
-                    Revoke
-                  </button>
-                )}
-              </article>
+              (() => {
+                const displayedStatus = displayedInvitationStatus(invitation)
+                return (
+                  <article className="invitation-row" key={invitation.id}>
+                    <span className="management-avatar">
+                      <UsersRound size={17} aria-hidden="true" />
+                    </span>
+                    <div className="invitation-row-copy">
+                      <strong>{invitation.invited_email}</strong>
+                      <span>
+                        {roleLabel(invitation.role_key)} · Created {dateLabel(invitation.created_at)}
+                      </span>
+                      <small>
+                        {displayedStatus === 'accepted'
+                          ? `Accepted ${invitation.accepted_at ? dateLabel(invitation.accepted_at) : ''}`
+                          : displayedStatus === 'pending'
+                            ? `Expires ${dateLabel(invitation.expires_at)}`
+                            : displayedStatus === 'expired'
+                              ? `Expired ${dateLabel(invitation.expires_at)}`
+                              : roleLabel(displayedStatus)}
+                      </small>
+                    </div>
+                    <span className={`invitation-status invitation-status-${displayedStatus}`}>
+                      {roleLabel(displayedStatus)}
+                    </span>
+                    {displayedStatus === 'pending' && (
+                      <button
+                        className="project-member-remove"
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => void revokeInvitation(invitation.id)}
+                      >
+                        Revoke
+                      </button>
+                    )}
+                  </article>
+                )
+              })()
             ))}
           </div>
         ) : (
@@ -460,37 +509,47 @@ export function OrganizationInvitationsPage() {
 }
 
 export function AcceptOrganizationInvitationPage() {
-  const { session } = useAuth()
+  const { session, isLoading: isAuthLoading } = useAuth()
   const { refreshOrganizations } = useOrganizationAccess()
-  const navigate = useNavigate()
   const location = useLocation()
-  const [searchParams] = useSearchParams()
-  const [token] = useState(() => searchParams.get('token') ?? '')
-  const [invitation, setInvitation] = useState<InvitationInfo | null>(null)
+  const navigate = useNavigate()
+  const token = useMemo(
+    () => getInvitationToken(location.search) ?? '',
+    [location.search],
+  )
+  const acceptancePath = createInvitationAcceptancePath(token) ?? '/accept-invitation'
+  const [invitationPreview, setInvitationPreview] = useState<{
+    token: string
+    invitation: InvitationInfo
+  } | null>(null)
+  const invitation =
+    invitationPreview?.token === token ? invitationPreview.invitation : null
+  const [fullName, setFullName] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [isLoading, setIsLoading] = useState(true)
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [confirmationSent, setConfirmationSent] = useState(false)
+  const [pendingSignupUserId, setPendingSignupUserId] = useState<string | null>(
+    null,
+  )
   const [error, setError] = useState<string | null>(null)
+  const signupAcceptanceStarted = useRef<string | null>(null)
 
   useEffect(() => {
-    if (searchParams.has('token')) {
-      navigate('/accept-invitation', { replace: true })
-    }
-  }, [navigate, searchParams])
+    if (isAuthLoading) return
 
-  useEffect(() => {
     let active = true
     // Reset the acceptance view while verifying the URL token for this session.
     // oxlint-disable-next-line react/set-state-in-effect
     setIsLoading(true)
     setError(null)
-    if (!token || !session?.user.id) {
-      setError(
-        token
-          ? 'Sign in with the invited email address to continue.'
-          : 'The invitation link is missing its one-time token.',
-      )
+    setInvitationPreview(null)
+    setConfirmationSent(false)
+    setPendingSignupUserId(null)
+    signupAcceptanceStarted.current = null
+    if (!token) {
+      setError('The invitation link is missing its one-time token.')
       setIsLoading(false)
       return
     }
@@ -506,9 +565,11 @@ export function AcceptOrganizationInvitationPage() {
         if (!parsed.success || !parsed.data[0]) {
           throw new Error('This invitation is invalid, expired, or unavailable.')
         }
-        if (active) setInvitation(parsed.data[0])
+        if (active) {
+          setInvitationPreview({ token, invitation: parsed.data[0] })
+        }
       } catch (loadError: unknown) {
-        if (active) setError(messageFrom(loadError))
+        if (active) setError(invitationMessageFrom(loadError))
       } finally {
         if (active) setIsLoading(false)
       }
@@ -517,7 +578,135 @@ export function AcceptOrganizationInvitationPage() {
     return () => {
       active = false
     }
-  }, [session?.user.id, token])
+  }, [isAuthLoading, session?.user.id, token])
+
+  const completeAcceptance = useCallback(async () => {
+    if (!invitation) {
+      throw new Error('The invitation is unavailable. Reopen the link from the invitation email.')
+    }
+
+    const organizationId = await acceptInvitationWithAuthenticatedUser(
+      {
+        getCurrentUser: async () => {
+          const { data, error: userError } = await supabase.auth.getUser()
+          if (userError) throw userError
+          return data.user
+        },
+        acceptToken: async (invitationToken) => {
+          const { data, error: acceptError } = await supabase.rpc(
+            'accept_organization_invitation',
+            { p_token: invitationToken },
+          )
+          if (acceptError) {
+            const { error: validationError } = await supabase.rpc(
+              'get_organization_invitation',
+              { p_token: invitationToken },
+            )
+            if (validationError) throw validationError
+            throw acceptError
+          }
+          if (typeof data !== 'string') {
+            throw new Error(
+              'The invitation was accepted, but the organization identifier was unavailable. Refresh before retrying.',
+            )
+          }
+          return data
+        },
+      },
+      token,
+      invitation.invited_email,
+    )
+
+    const refreshed = await refreshOrganizations(organizationId)
+    if (refreshed.error) {
+      throw new Error(
+        `The invitation was accepted, but organization access could not be refreshed: ${refreshed.error}. Reload before continuing.`,
+      )
+    }
+    if (!refreshed.organizations.some((organization) => organization.id === organizationId)) {
+      throw new Error(
+        'The invitation was accepted, but membership could not be verified. Reload before continuing.',
+      )
+    }
+    navigate('/app', { replace: true })
+  }, [invitation, navigate, refreshOrganizations, token])
+
+  useEffect(() => {
+    if (
+      !isPendingSignupSessionReady(
+        pendingSignupUserId,
+        session?.user.id ?? null,
+      ) ||
+      signupAcceptanceStarted.current === pendingSignupUserId
+    ) {
+      return
+    }
+
+    signupAcceptanceStarted.current = pendingSignupUserId
+    void (async () => {
+      try {
+        await completeAcceptance()
+      } catch (acceptError: unknown) {
+        signupAcceptanceStarted.current = null
+        setPendingSignupUserId(null)
+        setError(invitationMessageFrom(acceptError))
+      } finally {
+        setIsSubmitting(false)
+      }
+    })()
+  }, [completeAcceptance, pendingSignupUserId, session?.user.id])
+
+  async function registerInvitee(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError(null)
+    if (!token || !invitation || invitation.requires_password_setup !== true) {
+      setError('This invitation is unavailable for new account registration.')
+      return
+    }
+
+    const result = invitationSignupSchema.safeParse({
+      fullName,
+      password,
+      confirmPassword,
+    })
+    if (!result.success) {
+      setError(result.error.issues[0]?.message ?? 'Check your account details.')
+      return
+    }
+
+    setIsSubmitting(true)
+    let waitingForSession = false
+    try {
+      const signupInput = createInvitationSignupInput(
+        invitation.invited_email,
+        result.data.fullName,
+        result.data.password,
+        new URL(acceptancePath, window.location.origin).toString(),
+      )
+      const { data, error: signupError } =
+        await supabase.auth.signUp(signupInput)
+      if (signupError) throw signupError
+      setPassword('')
+      setConfirmPassword('')
+
+      if (!data.session) {
+        setConfirmationSent(true)
+        return
+      }
+      if (
+        data.session.user.email?.trim().toLowerCase() !==
+        invitation.invited_email.toLowerCase()
+      ) {
+        throw new Error('Sign in with the confirmed email address that received this invitation.')
+      }
+      waitingForSession = true
+      setPendingSignupUserId(data.session.user.id)
+    } catch (signupError: unknown) {
+      setError(invitationMessageFrom(signupError))
+    } finally {
+      if (!waitingForSession) setIsSubmitting(false)
+    }
+  }
 
   async function acceptInvitation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -530,7 +719,7 @@ export function AcceptOrganizationInvitationPage() {
       session?.user.email?.trim().toLowerCase() !==
       invitation.invited_email.toLowerCase()
     ) {
-      setError('Sign in with the email address that received this invitation.')
+      setError('Sign in with the confirmed email address that received this invitation.')
       return
     }
 
@@ -553,31 +742,9 @@ export function AcceptOrganizationInvitationPage() {
         })
         if (passwordError) throw passwordError
       }
-      const { data: organizationId, error: acceptError } = await supabase.rpc(
-        'accept_organization_invitation',
-        { p_token: token },
-      )
-      if (acceptError) throw acceptError
-      if (typeof organizationId !== 'string') {
-        throw new Error(
-          'The invitation was accepted, but the organization identifier was unavailable. Refresh before retrying.',
-        )
-      }
-
-      const refreshed = await refreshOrganizations(organizationId)
-      if (refreshed.error) {
-        throw new Error(
-          `The invitation was accepted, but organization access could not be refreshed: ${refreshed.error}. Reload before continuing.`,
-        )
-      }
-      if (!refreshed.organizations.some((organization) => organization.id === organizationId)) {
-        throw new Error(
-          'The invitation was accepted, but membership could not be verified. Reload before continuing.',
-        )
-      }
-      navigate('/app', { replace: true })
+      await completeAcceptance()
     } catch (acceptError: unknown) {
-      setError(messageFrom(acceptError))
+      setError(invitationMessageFrom(acceptError))
     } finally {
       setIsSubmitting(false)
     }
@@ -589,9 +756,9 @@ export function AcceptOrganizationInvitationPage() {
       setError(signOutError.message)
       return
     }
-    navigate('/login', {
+    navigate(createAuthPath('/login', acceptancePath), {
       replace: true,
-      state: { from: `${location.pathname}?token=${encodeURIComponent(token)}` },
+      state: { from: acceptancePath },
     })
   }
 
@@ -599,7 +766,11 @@ export function AcceptOrganizationInvitationPage() {
     <main className="app-content invitation-accept-page">
       <section className="onboarding-card invitation-accept-card">
         <span className="eyebrow">ORGANIZATION INVITATION</span>
-        <h1>Join an organization</h1>
+        <h1>
+          {!session && invitation?.requires_password_setup
+            ? 'Accept invitation / create account'
+            : 'Join an organization'}
+        </h1>
         {isLoading ? (
           <div className="loading-panel" aria-live="polite">
             <span className="loading-spinner" aria-hidden="true" />
@@ -613,22 +784,140 @@ export function AcceptOrganizationInvitationPage() {
               <strong>{roleLabel(invitation.role_key)}</strong>.
             </p>
             <p className="management-form-note">
-              Invite sent to {invitation.invited_email}. Expires{' '}
+              Invitation for {invitation.invited_email}. Expires{' '}
               {dateLabel(invitation.invitation_expires_at)}.
             </p>
-            {session?.user.email?.trim().toLowerCase() !==
-              invitation.invited_email.toLowerCase() && (
+            {!session && (
+              <>
+                {invitation.requires_password_setup ? (
+                  confirmationSent ? (
+                    <div className="confirmation-panel" role="status" aria-live="polite">
+                      <CheckCircle2 size={28} aria-hidden="true" />
+                      <h2>Verify your email</h2>
+                      <p>
+                        If email confirmation is required, check{' '}
+                        <strong>{invitation.invited_email}</strong> for a
+                        confirmation link. It will return you to this invitation;
+                        sign in with the same address if prompted.
+                      </p>
+                      <Link
+                        className="button-secondary"
+                        to={createAuthPath('/login', acceptancePath)}
+                        state={{ email: invitation.invited_email, from: acceptancePath }}
+                      >
+                        Sign in
+                      </Link>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="management-form-note">
+                        Create your account with the invited email address. Your
+                        organization access is granted only after verification and
+                        secure invitation acceptance.
+                      </p>
+                      {error && <Feedback>{error}</Feedback>}
+                      <form
+                        className="organization-form invitation-accept-form"
+                        onSubmit={(event) => void registerInvitee(event)}
+                      >
+                        <div className="form-field">
+                          <label htmlFor="invite-full-name">Full name</label>
+                          <input
+                            id="invite-full-name"
+                            autoComplete="name"
+                            maxLength={120}
+                            value={fullName}
+                            onChange={(event) => setFullName(event.target.value)}
+                            required
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="invite-email">Invited email address</label>
+                          <input
+                            id="invite-email"
+                            type="email"
+                            autoComplete="email"
+                            value={invitation.invited_email}
+                            readOnly
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="invite-password">Create password</label>
+                          <input
+                            id="invite-password"
+                            type="password"
+                            autoComplete="new-password"
+                            minLength={8}
+                            maxLength={128}
+                            value={password}
+                            onChange={(event) => setPassword(event.target.value)}
+                            required
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="invite-confirm-password">Confirm password</label>
+                          <input
+                            id="invite-confirm-password"
+                            type="password"
+                            autoComplete="new-password"
+                            minLength={8}
+                            maxLength={128}
+                            value={confirmPassword}
+                            onChange={(event) => setConfirmPassword(event.target.value)}
+                            required
+                          />
+                        </div>
+                        <button
+                          className="primary-button"
+                          type="submit"
+                          disabled={isSubmitting}
+                        >
+                          {isSubmitting ? 'Creating account...' : 'Create account and accept'}
+                          {!isSubmitting && <KeyRound size={16} aria-hidden="true" />}
+                        </button>
+                      </form>
+                      <p className="auth-switch">
+                        Already have an account?{' '}
+                        <Link
+                          className="text-link"
+                          to={createAuthPath('/login', acceptancePath)}
+                          state={{ email: invitation.invited_email, from: acceptancePath }}
+                        >
+                          Sign in
+                        </Link>
+                      </p>
+                    </>
+                  )
+                ) : (
+                  <>
+                    <p className="management-form-note">
+                      Sign in with the invited email address to continue. Only
+                      the organization-assigned role can be granted.
+                    </p>
+                    <Link
+                      className="primary-button"
+                      to={createAuthPath('/login', acceptancePath)}
+                      state={{ email: invitation.invited_email, from: acceptancePath }}
+                    >
+                      Sign in <ArrowRight size={15} aria-hidden="true" />
+                    </Link>
+                  </>
+                )}
+              </>
+            )}
+            {session && session.user.email?.trim().toLowerCase() !== invitation.invited_email.toLowerCase() && (
               <Feedback>
                 You are signed in as {session?.user.email ?? 'another account'}.
                 Use the account that received this invitation.
               </Feedback>
             )}
-            {invitation.requires_password_setup && (
+            {session && invitation.requires_password_setup && (
               <p className="management-form-note">
                 Set a password for your new CLYVORA account before joining.
               </p>
             )}
-            {error && <Feedback>{error}</Feedback>}
+            {session && error && <Feedback>{error}</Feedback>}
+            {session && (
             <form
               className="organization-form invitation-accept-form"
               onSubmit={(event) => void acceptInvitation(event)}
@@ -676,8 +965,8 @@ export function AcceptOrganizationInvitationPage() {
                 {!isSubmitting && <ArrowRight size={17} aria-hidden="true" />}
               </button>
             </form>
-            {session?.user.email?.trim().toLowerCase() !==
-              invitation.invited_email.toLowerCase() && (
+            )}
+            {session && session.user.email?.trim().toLowerCase() !== invitation.invited_email.toLowerCase() && (
               <button
                 className="text-link invitation-switch-account"
                 type="button"

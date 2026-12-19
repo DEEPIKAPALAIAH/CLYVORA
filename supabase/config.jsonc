@@ -38,7 +38,7 @@
 
   "db": {
     // Port to use for the local database URL.
-    "port": 54322,
+    "port": 54330,
     // Port used by db diff command to initialize the shadow database.
     "shadow_port": 54320,
     // Maximum amount of time to wait for health check when starting the local database.
@@ -190,7 +190,17 @@
     // The public URL that Auth serves on. Defaults to the API external URL with `/auth/v1` appended.
     // "external_url": "",
     // A list of *exact* URLs that auth providers are permitted to redirect to post authentication.
-    "additional_redirect_urls": ["http://127.0.0.1:5173"],
+    "additional_redirect_urls": [
+      "http://127.0.0.1:5173",
+      "http://localhost:5173/reset-password",
+      "http://127.0.0.1:5173/reset-password",
+      "http://localhost:5173/accept-invitation",
+      "http://127.0.0.1:5173/accept-invitation",
+      "http://localhost:5173/accept-invitation?token=*",
+      "http://127.0.0.1:5173/accept-invitation?token=*",
+      "http://localhost:5173/reset-password?returnTo=*",
+      "http://127.0.0.1:5173/reset-password?returnTo=*"
+    ],
     // How long tokens are valid for, in seconds. Defaults to 3600 (1 hour), maximum 604,800 (1 week).
     "jwt_expiry": 3600,
     // JWT issuer URL. If not set, defaults to auth.external_url.
@@ -463,6 +473,17 @@
     // "secrets": {
     //   "secret_key": "env(SECRET_VALUE)"
     // },
+  },
+
+  "functions": {
+    // The function validates user JWTs itself and requires a separate secret for scheduled jobs.
+    "email-service": {
+      "verify_jwt": false
+    },
+    // The function verifies its own rotating deployment secret for scheduled invocations.
+    "ai-retention-cleanup": {
+      "verify_jwt": false
+    }
   },
 
   "analytics": {

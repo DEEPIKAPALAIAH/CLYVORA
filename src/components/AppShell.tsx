@@ -14,9 +14,11 @@ import {
   Command,
   LayoutDashboard,
   LogOut,
+  KeyRound,
   Menu,
   Search,
   Settings,
+  Sparkles,
   UsersRound,
   X,
 } from 'lucide-react'
@@ -31,7 +33,11 @@ import { useAuth } from '../auth/useAuth'
 import { useOrganizationAccess } from '../auth/useOrganizationAccess'
 import { Brand } from './Brand'
 import { supabase } from '../lib/supabase'
-import { hasOrganizationPermission } from '../lib/organizationManagement'
+import { createTaskDetailPath } from '../lib/taskNavigation'
+import {
+  hasOrganizationPermission,
+  UnexpectedOrganizationPermissionResponseError,
+} from '../lib/organizationManagement'
 
 const navigation = [
   { label: 'Dashboard', to: '/app', icon: LayoutDashboard, end: true },
@@ -41,7 +47,10 @@ const navigation = [
   { label: 'Departments', to: '/app/departments', icon: Building2 },
   { label: 'Attendance', to: '/app/attendance', icon: Clock3 },
   { label: 'Leave Management', to: '/app/leave', icon: CalendarDays },
+  { label: 'Work activity', to: '/app/monitoring', icon: Activity },
   { label: 'Calendar', to: '/app/calendar', icon: CalendarDays },
+  { label: 'Notifications', to: '/app/notifications', icon: Bell },
+  { label: 'AI workspace', to: '/app/ai', icon: Sparkles },
   { label: 'Reports & Analytics', to: '/app/reports', icon: ChartNoAxesCombined },
   {
     label: 'Organization members',
@@ -60,9 +69,98 @@ type SearchHit = {
   kind: string
 }
 
+type PermissionDiagnosticReason =
+  | 'no_authenticated_user'
+  | 'no_active_organization'
+  | 'missing_membership'
+  | 'membership_lookup_error'
+  | 'rpc_returned_false'
+  | 'rpc_error'
+  | 'unexpected_response'
+
+type PermissionDiagnosticContext = {
+  userId: string | undefined
+  organizationId: string | undefined
+  authenticated: boolean
+  organizationSelected: boolean
+  organizationCount: number
+}
+
+function sanitizePermissionDiagnosticText(value: string) {
+  return value
+    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+    .replace(
+      /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+      '[redacted token]',
+    )
+    .replace(/\b(?:sb_publishable|sb_secret)_[A-Za-z0-9_-]+\b/g, '[redacted key]')
+    .replace(/\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b/gi, '[redacted email]')
+    .replace(
+      /\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi,
+      '[redacted id]',
+    )
+    .replace(
+      /\b(access[_ -]?token|refresh[_ -]?token|api[_ -]?key|service[_ -]?role[_ -]?key|password|session[_ -]?cookie)\s*[:=]\s*[^\s,;]+/gi,
+      '$1=[redacted]',
+    )
+    .slice(0, 500)
+}
+
+function readPermissionErrorField(error: unknown, field: 'code' | 'message' | 'details') {
+  if (field === 'message' && error instanceof Error) {
+    return sanitizePermissionDiagnosticText(error.message)
+  }
+  if (typeof error !== 'object' || error === null) return null
+
+  const value = (error as Record<string, unknown>)[field]
+  return typeof value === 'string'
+    ? sanitizePermissionDiagnosticText(value)
+    : null
+}
+
+function logPermissionDiagnostic(
+  lastDiagnosticKey: { current: string | null },
+  reason: PermissionDiagnosticReason,
+  context: PermissionDiagnosticContext,
+  error?: unknown,
+  responseType?: string,
+) {
+  if (!import.meta.env.DEV) return
+
+  const code = error ? readPermissionErrorField(error, 'code') : null
+  const message = error ? readPermissionErrorField(error, 'message') : null
+  const details = error ? readPermissionErrorField(error, 'details') : null
+  const key = [
+    context.userId ?? '',
+    context.organizationId ?? '',
+    reason,
+    code ?? '',
+    message ?? '',
+    details ?? '',
+    responseType ?? '',
+  ].join('|')
+  if (lastDiagnosticKey.current === key) return
+  lastDiagnosticKey.current = key
+
+  const diagnostic: Record<string, string | number | boolean | null> = {
+    reason,
+    permissionKey: 'memberships:manage',
+    authenticated: context.authenticated,
+    organizationSelected: context.organizationSelected,
+    organizationCount: context.organizationCount,
+  }
+  if (reason === 'rpc_error') {
+    diagnostic.code = code
+    diagnostic.message = message
+    diagnostic.details = details
+  }
+  if (responseType) diagnostic.responseType = responseType
+
+  console.warn('[CLYVORA organization permission diagnostic]', diagnostic)
+}
+
 function GlobalSearch() {
   const { selectedOrganization } = useOrganizationAccess()
-  const { session } = useAuth()
   const searchInput = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<SearchHit[]>([])
@@ -101,10 +199,9 @@ function GlobalSearch() {
               .limit(4),
             supabase
               .from('tasks')
-              .select('id, title, status')
+              .select('id, title, status, project_id')
               .eq('organization_id', selectedOrganization.id)
               .ilike('title', pattern)
-              .eq('assignee_user_id', session?.user.id ?? '')
               .limit(4),
             supabase
               .from('employees')
@@ -131,7 +228,7 @@ function GlobalSearch() {
               id: task.id,
               label: task.title,
               detail: task.status.replaceAll('_', ' '),
-              to: '/app/tasks',
+              to: createTaskDetailPath(task.project_id, task.id) ?? '/app/tasks',
               kind: 'Task',
             })),
             ...(employeeResult.data ?? []).map((employee) => ({
@@ -161,7 +258,7 @@ function GlobalSearch() {
       active = false
       window.clearTimeout(timeout)
     }
-  }, [query, selectedOrganization, session?.user.id])
+  }, [query, selectedOrganization])
 
   const showResults = query.trim().length >= 2
 
@@ -217,12 +314,13 @@ function GlobalSearch() {
 }
 
 export function AuthenticatedLayout() {
-  const { session } = useAuth()
+  const { session, isLoading: authLoading } = useAuth()
   const {
     organizations,
     selectedOrganization,
     selectOrganization,
     isLoading: organizationsLoading,
+    error: organizationAccessError,
   } = useOrganizationAccess()
   const location = useLocation()
   const navigate = useNavigate()
@@ -240,40 +338,191 @@ export function AuthenticatedLayout() {
     error: string | null
   } | null>(null)
   const selectedOrganizationId = selectedOrganization?.id
+  const notificationUserId = session?.user.id
+  const lastPermissionDiagnosticKey = useRef<string | null>(null)
+  const notificationScope = selectedOrganizationId && notificationUserId
+    ? `${selectedOrganizationId}:${notificationUserId}`
+    : null
+  const [unreadNotifications, setUnreadNotifications] = useState<{
+    scope: string
+    count: number
+  } | null>(null)
+
+  useEffect(() => {
+    if (authLoading || !notificationUserId) return
+    let active = true
+    const processEmailNotifications = async () => {
+      const { error } = await supabase.functions.invoke('email-service', {
+        body: { action: 'process' },
+      })
+      if (active && error && import.meta.env.DEV) {
+        console.warn('Pending email notifications could not be processed.')
+      }
+    }
+    void processEmailNotifications()
+    const interval = window.setInterval(
+      () => void processEmailNotifications(),
+      120_000,
+    )
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [authLoading, notificationUserId])
 
   useEffect(() => {
     let active = true
-    if (!selectedOrganizationId) return
+    const diagnosticContext: PermissionDiagnosticContext = {
+      userId: notificationUserId,
+      organizationId: selectedOrganizationId,
+      authenticated: Boolean(notificationUserId),
+      organizationSelected: Boolean(selectedOrganizationId),
+      organizationCount: organizations.length,
+    }
+
+    if (authLoading || organizationsLoading) return
+    if (!notificationUserId) {
+      logPermissionDiagnostic(
+        lastPermissionDiagnosticKey,
+        'no_authenticated_user',
+        diagnosticContext,
+      )
+      return
+    }
+    if (organizationAccessError) {
+      logPermissionDiagnostic(
+        lastPermissionDiagnosticKey,
+        'membership_lookup_error',
+        diagnosticContext,
+      )
+      return
+    }
+    if (organizations.length === 0) {
+      logPermissionDiagnostic(
+        lastPermissionDiagnosticKey,
+        'missing_membership',
+        diagnosticContext,
+      )
+      return
+    }
+    if (!selectedOrganizationId) {
+      logPermissionDiagnostic(
+        lastPermissionDiagnosticKey,
+        'no_active_organization',
+        diagnosticContext,
+      )
+      return
+    }
+    if (!organizations.some((organization) => organization.id === selectedOrganizationId)) {
+      logPermissionDiagnostic(
+        lastPermissionDiagnosticKey,
+        'missing_membership',
+        diagnosticContext,
+      )
+      return
+    }
 
     void hasOrganizationPermission(selectedOrganizationId, 'memberships:manage')
       .then((allowed) => {
-        if (active) {
-          setMembershipAccess({
-            organizationId: selectedOrganizationId,
-            allowed,
-            error: null,
-          })
+        if (!active) return
+        if (!allowed) {
+          logPermissionDiagnostic(
+            lastPermissionDiagnosticKey,
+            'rpc_returned_false',
+            diagnosticContext,
+          )
+        } else {
+          lastPermissionDiagnosticKey.current = null
         }
+        setMembershipAccess({
+          organizationId: selectedOrganizationId,
+          allowed,
+          error: null,
+        })
       })
       .catch((error: unknown) => {
-        if (active) {
-          setMembershipAccess({
-            organizationId: selectedOrganizationId,
-            allowed: false,
-            error:
-              error instanceof Error
-                ? error.message
-                : 'Organization member access could not be verified.',
-          })
-        }
+        if (!active) return
+        const unexpectedResponse =
+          error instanceof UnexpectedOrganizationPermissionResponseError
+        logPermissionDiagnostic(
+          lastPermissionDiagnosticKey,
+          unexpectedResponse ? 'unexpected_response' : 'rpc_error',
+          diagnosticContext,
+          error,
+          unexpectedResponse ? error.responseType : undefined,
+        )
+        setMembershipAccess({
+          organizationId: selectedOrganizationId,
+          allowed: false,
+          error: 'Organization member access could not be verified.',
+        })
       })
 
     return () => {
       active = false
     }
-  }, [selectedOrganizationId])
+  }, [
+    authLoading,
+    notificationUserId,
+    selectedOrganizationId,
+    organizations,
+    organizationsLoading,
+    organizationAccessError,
+  ])
 
+  useEffect(() => {
+    if (
+      authLoading ||
+      !selectedOrganizationId ||
+      !notificationUserId ||
+      !notificationScope
+    ) {
+      return
+    }
+
+    let active = true
+    const refreshCount = async () => {
+      const { count, error } = await supabase
+        .from('notifications')
+        .select('id', { count: 'exact', head: true })
+        .eq('organization_id', selectedOrganizationId)
+        .eq('recipient_user_id', notificationUserId)
+        .eq('in_app_visible', true)
+        .is('read_at', null)
+      if (active && !error) {
+        setUnreadNotifications({ scope: notificationScope, count: count ?? 0 })
+      }
+    }
+    void refreshCount()
+    const channel = supabase
+      .channel(`shell-notifications:${selectedOrganizationId}:${notificationUserId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          filter: `recipient_user_id=eq.${notificationUserId}`,
+        },
+        () => void refreshCount(),
+      )
+      .subscribe()
+    return () => {
+      active = false
+      void supabase.removeChannel(channel)
+    }
+  }, [
+    authLoading,
+    selectedOrganizationId,
+    notificationUserId,
+    notificationScope,
+  ])
+
+  const selectedOrganizationIsMember = organizations.some(
+    (organization) => organization.id === selectedOrganizationId,
+  )
   const currentMembershipAccess =
+    selectedOrganizationIsMember &&
     membershipAccess?.organizationId === selectedOrganizationId
       ? membershipAccess
       : null
@@ -303,6 +552,12 @@ export function AuthenticatedLayout() {
     typeof session?.user.user_metadata?.full_name === 'string'
       ? session.user.user_metadata.full_name
       : session?.user.email?.split('@')[0] ?? 'Account'
+  const unreadNotificationCount = notificationScope
+    && unreadNotifications?.scope === notificationScope
+    ? unreadNotifications.count
+    : 0
+  const authNotice =
+    (location.state as { authNotice?: unknown } | null)?.authNotice
 
   async function handleSignOut() {
     setSignOutError(null)
@@ -417,7 +672,11 @@ export function AuthenticatedLayout() {
             <div className="breadcrumb">
               <span>Workspace</span>
               <ChevronRight size={14} aria-hidden="true" />
-              <strong>{activeItem.label}</strong>
+              <strong>
+                {location.pathname === '/app/account'
+                  ? 'Account security'
+                  : activeItem.label}
+              </strong>
             </div>
           </div>
           <div className="topbar-actions">
@@ -426,11 +685,18 @@ export function AuthenticatedLayout() {
             />
             <Link
               className="icon-action notification-action"
-              to="/app#activity"
-              aria-label="View recent organization activity"
-              title="Recent activity"
+              to="/app/notifications"
+              aria-label={unreadNotificationCount
+                ? `Notifications, ${unreadNotificationCount} unread`
+                : 'Notifications'}
+              title={unreadNotificationCount ? `${unreadNotificationCount} unread notifications` : 'Notifications'}
             >
               <Bell size={18} strokeWidth={1.8} />
+              {unreadNotificationCount > 0 && (
+                <span className="notification-count" aria-hidden="true">
+                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                </span>
+              )}
             </Link>
             <label className="organization-selector">
               <span className="sr-only">Active organization</span>
@@ -483,6 +749,13 @@ export function AuthenticatedLayout() {
                   >
                     <Settings size={15} /> Settings
                   </Link>
+                  <Link
+                    role="menuitem"
+                    to="/app/account"
+                    onClick={() => setProfileOpen(false)}
+                  >
+                    <KeyRound size={15} /> Account security
+                  </Link>
                   <button
                     role="menuitem"
                     type="button"
@@ -497,6 +770,11 @@ export function AuthenticatedLayout() {
             </div>
           </div>
         </header>
+        {typeof authNotice === 'string' && (
+          <div className="shell-feedback success" role="status" aria-live="polite">
+            {authNotice}
+          </div>
+        )}
         {(signOutError || organizationError || currentMembershipAccess?.error) && (
           <div className="shell-feedback" role="alert">
             {signOutError ?? organizationError ?? currentMembershipAccess?.error}

@@ -26,6 +26,23 @@ import {
   AcceptOrganizationInvitationPage,
   OrganizationInvitationsPage,
 } from './pages/OrganizationInvitationsPage'
+import TasksPage from './pages/TasksPage'
+import {
+  AttendancePage,
+  LeavePage,
+  MonitoringPage,
+  ReportsPage,
+} from './pages/WorkforcePages'
+import CalendarPage from './pages/CalendarPage'
+import NotificationsPage from './pages/NotificationsPage'
+import OrganizationSettingsPage from './pages/OrganizationSettingsPage'
+import AIAssistantPage from './pages/AIAssistantPage'
+import AccountSecurityPage from './pages/AccountSecurityPage'
+import {
+  ForgotPasswordPage,
+  ResetPasswordPage,
+} from './pages/PasswordRecoveryPage'
+import { getAuthenticatedGuestRedirectPath } from './lib/invitationRegistration'
 import './App.css'
 
 function LoadingScreen() {
@@ -40,8 +57,11 @@ function LoadingScreen() {
 
 function GuestRoutes() {
   const { isLoading, session } = useAuth()
+  const location = useLocation()
   if (isLoading) return <LoadingScreen />
-  return session ? <Navigate to="/app" replace /> : <Outlet />
+  return session
+    ? <Navigate to={getAuthenticatedGuestRedirectPath(location.search)} replace />
+    : <Outlet />
 }
 
 function ProtectedRoutes() {
@@ -63,15 +83,17 @@ function ProtectedRoutes() {
 function App() {
   return (
     <Routes>
+      <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+      <Route path="/reset-password" element={<ResetPasswordPage />} />
+      <Route
+        path="/accept-invitation"
+        element={<AcceptOrganizationInvitationPage />}
+      />
       <Route element={<GuestRoutes />}>
         <Route path="/login" element={<AuthPage mode="login" />} />
         <Route path="/signup" element={<AuthPage mode="signup" />} />
       </Route>
       <Route element={<ProtectedRoutes />}>
-        <Route
-          path="/accept-invitation"
-          element={<AcceptOrganizationInvitationPage />}
-        />
         <Route element={<AuthenticatedLayout />}>
           <Route path="/app" element={<DashboardPage />} />
           <Route path="/app/employees" element={<EmployeesPage />} />
@@ -104,6 +126,16 @@ function App() {
             path="/app/projects/:projectId"
             element={<ProjectDetailsPage />}
           />
+          <Route path="/app/tasks" element={<TasksPage />} />
+          <Route path="/app/attendance" element={<AttendancePage />} />
+          <Route path="/app/leave" element={<LeavePage />} />
+          <Route path="/app/monitoring" element={<MonitoringPage />} />
+          <Route path="/app/reports" element={<ReportsPage />} />
+          <Route path="/app/calendar" element={<CalendarPage />} />
+          <Route path="/app/notifications" element={<NotificationsPage />} />
+          <Route path="/app/ai" element={<AIAssistantPage />} />
+          <Route path="/app/account" element={<AccountSecurityPage />} />
+          <Route path="/app/settings" element={<OrganizationSettingsPage />} />
           <Route
             path="/app/members"
             element={<OrganizationInvitationsPage />}

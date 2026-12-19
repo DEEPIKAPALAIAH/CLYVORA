@@ -168,7 +168,7 @@ export function DepartmentsPage() {
           />
         </label>
 
-        {filteredDepartments.length ? (
+        {currentState.error ? null : filteredDepartments.length ? (
           <div className="department-card-grid">
             {filteredDepartments.map((department) => (
               <article className="department-management-card" key={department.id}>
@@ -353,8 +353,11 @@ export function DepartmentDetailsPage() {
   )
 
   async function assignManager() {
-    if (!session?.user.id) return
     setManagerError(null)
+    if (!session?.user.id) {
+      setManagerError('Your session has expired. Sign in again before assigning a manager.')
+      return
+    }
     setIsSavingManager(true)
     try {
       const { error } = await supabase

@@ -1,4 +1,12 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import {
+  EmailDeliveryError,
+  escapeEmailHtml,
+  getEmailProviderStatus,
+  sendEmail,
+} from '../_shared/email.ts'
+import { createInvitationUrl, resolveAppUrl } from '../_shared/appUrl.ts'
+import { mapInvitationRpcError } from './errorMapping.ts'
 
 const allowedRoles = new Set(['admin', 'manager', 'team_leader', 'member'])
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -24,19 +32,6 @@ function jsonResponse(
   })
 }
 
-function isExistingAccountError(error: {
-  code?: string
-  message?: string
-  status?: number
-}) {
-  return (
-    error.code === 'email_exists' ||
-    error.code === 'user_already_exists' ||
-    (error.status === 422 &&
-      /already (registered|exists)|user exists/i.test(error.message ?? ''))
-  )
-}
-
 function createToken() {
   const bytes = crypto.getRandomValues(new Uint8Array(32))
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -50,9 +45,13 @@ async function hashToken(token: string) {
 }
 
 Deno.serve(async (request) => {
-  const appUrl = Deno.env.get('APP_URL') ?? 'http://localhost:5173'
+  let appUrl: string
   let appOrigin: string
   try {
+    appUrl = resolveAppUrl(
+      Deno.env.get('APP_URL'),
+      Deno.env.get('SUPABASE_URL'),
+    )
     appOrigin = new URL(appUrl).origin
   } catch {
     return new Response('Invitation service is not configured.', {
@@ -170,21 +169,9 @@ Deno.serve(async (request) => {
       },
     )
     if (invitationError) {
-      const status =
-        invitationError.code === '42501'
-          ? 403
-          : invitationError.code === '23505'
-            ? 409
-            : 400
+      const { status, message } = mapInvitationRpcError(invitationError)
       return jsonResponse(
-        {
-          message:
-            invitationError.code === '23505'
-              ? 'This email is already a member or has a pending invitation.'
-              : invitationError.code === '42501'
-                ? 'Only an organization owner can invite members.'
-                : 'The invitation details could not be accepted.',
-        },
+        { message },
         status,
         appOrigin,
       )
@@ -201,69 +188,108 @@ Deno.serve(async (request) => {
       )
     }
 
-    const acceptanceUrl = new URL('/accept-invitation', appUrl)
-    acceptanceUrl.searchParams.set('token', token)
-    const { error: sendError } = await admin.auth.admin.inviteUserByEmail(
-      email,
-      { redirectTo: acceptanceUrl.toString() },
-    )
+    const acceptanceUrl = createInvitationUrl(appUrl, token)
+    const provider = getEmailProviderStatus()
+    const { data: attempt, error: attemptError } = await admin
+      .from('email_delivery_attempts')
+      .insert({
+        organization_id: organizationId,
+        requested_by: userData.user.id,
+        event_type: 'organization_invitation',
+        idempotency_key: `organization-invitation:${invitationId}`,
+        provider: provider.provider,
+        status: 'sending',
+      })
+      .select('id')
+      .single()
 
-    if (sendError && isExistingAccountError(sendError)) {
-      const { error: existingAccountError } = await admin.rpc(
-        'mark_organization_invitation_existing_account',
-        {
-          p_organization_id: organizationId,
-          p_invitation_id: invitationId,
-        },
-      )
-      if (existingAccountError) {
-        console.error('Could not update existing-account invitation state.')
-        return jsonResponse(
-          { message: 'The invitation could not be prepared.' },
-          500,
-          appOrigin,
-        )
-      }
+    if (attemptError || !attempt) {
+      console.error('Invitation email attempt could not be recorded.')
       return jsonResponse(
         {
           email_sent: false,
-          acceptance_url: acceptanceUrl.toString(),
+          acceptance_url: acceptanceUrl,
           message:
-            'This account already exists. Share this one-time link with the invited person; they must sign in with the invited email address.',
+            'The invitation is ready, but its email could not be safely queued. Share this one-time link only with the invited person.',
         },
         200,
         appOrigin,
       )
     }
 
-    if (sendError) {
-      const { error: revokeError } = await caller.rpc(
-        'revoke_organization_invitation',
-        {
-          p_organization_id: organizationId,
-          p_invitation_id: invitationId,
-        },
-      )
-      if (revokeError) {
-        console.error('Invite email failed and its pending invitation could not be revoked.')
+    let deliveryError: string | null = null
+    try {
+      if (!provider.configured) {
+        throw new EmailDeliveryError(
+          'No email provider is configured or its configuration is incomplete.',
+          provider.provider,
+        )
       }
+      const { data: organization, error: organizationError } = await admin
+        .from('organizations')
+        .select('name')
+        .eq('id', organizationId)
+        .maybeSingle()
+      if (organizationError || !organization?.name) {
+        throw new EmailDeliveryError(
+          'The invitation email could not be prepared.',
+          provider.provider,
+        )
+      }
+      const organizationName = organization.name
+      const link = acceptanceUrl
+      const text = `You have been invited to join ${organizationName} in CLYVORA. Open this one-time link to continue: ${link}\n\nThe link expires in seven days. The account used to accept must have the invited, confirmed email address.`
+      const html = `<p>You have been invited to join ${escapeEmailHtml(organizationName)} in CLYVORA.</p><p><a href="${escapeEmailHtml(link)}">Continue with this one-time invitation</a></p><p>The link expires in seven days. The account used to accept must have the invited, confirmed email address.</p>`
+      await sendEmail({
+        to: email,
+        subject: 'You have a CLYVORA organization invitation',
+        text,
+        html,
+        messageId: `<invitation-${invitationId}@clyvora>`,
+      })
+    } catch (sendError: unknown) {
+      deliveryError = sendError instanceof EmailDeliveryError
+        ? sendError.message
+        : 'The email provider could not deliver the invitation.'
+    }
+
+    const { error: recordError } = await admin
+      .from('email_delivery_attempts')
+      .update({
+        status: deliveryError ? 'failed' : 'delivered',
+        error_message: deliveryError,
+        completed_at: new Date().toISOString(),
+      })
+      .eq('id', attempt.id)
+
+    if (recordError) {
+      console.error('Invitation email result could not be recorded.')
       return jsonResponse(
         {
-          message: revokeError
-            ? 'The invitation email failed and the pending invitation could not be revoked. Revoke it from the invitations page before retrying.'
-            : 'The invitation email could not be sent. Check Auth email configuration and try again.',
+          email_sent: false,
+          acceptance_url: acceptanceUrl,
+          message:
+            'The invitation is active, but email delivery status could not be verified. Share this one-time link only with the invited person.',
         },
-        502,
+        200,
         appOrigin,
       )
     }
 
-    return jsonResponse({ email_sent: true }, 200, appOrigin)
-  } catch (error: unknown) {
-    console.error(
-      'Organization invitation request failed.',
-      error instanceof Error ? error.message : 'Unknown error',
+    return jsonResponse(
+      deliveryError
+        ? {
+            email_sent: false,
+            acceptance_url: acceptanceUrl,
+            message:
+              'The invitation is active, but email could not be delivered. Share this one-time link only with the invited person; the link expires in seven days.',
+          }
+        : { email_sent: true },
+      200,
+      appOrigin,
     )
+  } catch {
+    console.error('Organization invitation request failed.')
     return jsonResponse(
       { message: 'The invitation request could not be completed.' },
       500,

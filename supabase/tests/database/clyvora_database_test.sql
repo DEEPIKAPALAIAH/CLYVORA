@@ -320,7 +320,7 @@ SELECT extensions.ok(
 );
 SELECT extensions.ok(
   (
-    SELECT pg_catalog.count(*) = 18
+    SELECT pg_catalog.count(*) = 20
       AND pg_catalog.bool_and(
         function_role.rolname NOT IN ('anon', 'authenticated')
         AND (
@@ -366,7 +366,8 @@ SELECT extensions.ok(
         'can_coordinate_project', 'can_manage_project_membership',
         'can_manage_project_tasks', 'can_read_project', 'create_project',
         'set_project_manager', 'set_project_owner',
-        'set_organization_member_role'
+        'set_organization_member_role', 'can_comment_on_project',
+        'set_project_member_comment_permission'
       ])
   ),
   'SECURITY DEFINER functions have trusted owners and an empty search_path'
@@ -381,7 +382,10 @@ SELECT extensions.ok(
   AND has_function_privilege('authenticated', 'public.set_project_manager(uuid, uuid, uuid)', 'EXECUTE')
   AND has_function_privilege('authenticated', 'public.set_project_owner(uuid, uuid, uuid)', 'EXECUTE')
   AND has_function_privilege('authenticated', 'public.set_organization_member_role(uuid, uuid, text)', 'EXECUTE')
+  AND has_function_privilege('authenticated', 'public.can_comment_on_project(uuid, uuid)', 'EXECUTE')
+  AND has_function_privilege('authenticated', 'public.set_project_member_comment_permission(uuid, uuid, uuid, boolean)', 'EXECUTE')
   AND has_function_privilege('authenticated', 'public.get_project_progress(uuid)', 'EXECUTE')
+  AND NOT has_function_privilege('authenticated', 'public.organization_user_has_role(uuid, uuid, text)', 'EXECUTE')
   AND NOT has_function_privilege('anon', 'public.is_organization_member(uuid)', 'EXECUTE')
   AND NOT has_function_privilege('anon', 'public.has_organization_permission(uuid, text)', 'EXECUTE')
   AND NOT has_function_privilege('anon', 'public.is_project_member(uuid, uuid)', 'EXECUTE')
@@ -391,10 +395,14 @@ SELECT extensions.ok(
   AND NOT has_function_privilege('anon', 'public.set_project_manager(uuid, uuid, uuid)', 'EXECUTE')
   AND NOT has_function_privilege('anon', 'public.set_project_owner(uuid, uuid, uuid)', 'EXECUTE')
   AND NOT has_function_privilege('anon', 'public.set_organization_member_role(uuid, uuid, text)', 'EXECUTE')
+  AND NOT has_function_privilege('anon', 'public.can_comment_on_project(uuid, uuid)', 'EXECUTE')
+  AND NOT has_function_privilege('anon', 'public.set_project_member_comment_permission(uuid, uuid, uuid, boolean)', 'EXECUTE')
+  AND NOT has_function_privilege('anon', 'public.organization_user_has_role(uuid, uuid, text)', 'EXECUTE')
   AND NOT has_function_privilege('anon', 'public.get_project_progress(uuid)', 'EXECUTE')
   AND NOT has_function_privilege('authenticated', 'public.set_updated_at()', 'EXECUTE')
   AND NOT has_function_privilege('authenticated', 'public.prevent_organization_reassignment()', 'EXECUTE')
-  AND NOT has_function_privilege('authenticated', 'public.validate_task_parent()', 'EXECUTE'),
+  AND NOT has_function_privilege('authenticated', 'public.validate_task_parent()', 'EXECUTE')
+  AND NOT has_function_privilege('authenticated', 'public.clear_non_viewer_comment_permission()', 'EXECUTE'),
   'Function execute grants match the intended authenticated and trigger-only callers'
 );
 SELECT extensions.ok(
@@ -427,6 +435,7 @@ SELECT extensions.ok(
         ('employees', 'employees_prevent_reassignment'),
         ('projects', 'projects_prevent_reassignment'),
         ('project_memberships', 'project_memberships_prevent_reassignment'),
+        ('project_memberships', 'project_memberships_clear_non_viewer_comment_permission'),
         ('tasks', 'tasks_prevent_reassignment'),
         ('tasks', 'tasks_validate_parent')
     ),
@@ -446,7 +455,7 @@ SELECT extensions.ok(
        FROM actual_triggers AS actual
        JOIN expected_triggers AS expected
          ON expected.table_name = actual.table_name
-        AND expected.trigger_name = actual.trigger_name) = 15
+        AND expected.trigger_name = actual.trigger_name) = 16
       AND NOT EXISTS (
         SELECT 1
         FROM expected_triggers AS expected
@@ -477,7 +486,7 @@ SET LOCAL ROLE authenticated;
 
 SELECT extensions.is(
   (SELECT pg_catalog.count(*) FROM public.permissions),
-  19::bigint,
+  27::bigint,
   'Authenticated users can read the permission catalog'
 );
 SELECT extensions.is(
@@ -601,7 +610,7 @@ SELECT extensions.is(
     WHERE rp.organization_id = current_setting('clyvora.test.org_a')::uuid
       AND r.role_key = 'owner'
   ),
-  19::bigint,
+  27::bigint,
   'Onboarding grants the owner every seeded permission'
 );
 SELECT extensions.is(
@@ -1074,6 +1083,67 @@ SELECT extensions.throws_ok(
 );
 
 RESET ROLE;
+SELECT extensions.ok(
+  NOT public.organization_user_has_permission(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.admin_a')::uuid,
+    'employees:manage'
+  )
+  AND NOT public.organization_user_has_permission(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.admin_a')::uuid,
+    'projects:manage'
+  )
+  AND NOT public.organization_user_has_permission(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.admin_a')::uuid,
+    'tasks:manage'
+  )
+  AND NOT public.organization_user_has_permission(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.admin_a')::uuid,
+    'organization:manage'
+  ),
+  'Admin starts without default role permissions'
+);
+DO $owner_grants_admin_permissions$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$owner_grants_admin_permissions$;
+SET LOCAL ROLE authenticated;
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'employees:manage',
+  'grant'
+);
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'projects:manage',
+  'grant'
+);
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'tasks:manage',
+  'grant'
+);
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'organization:manage',
+  'grant'
+);
+RESET ROLE;
 DO $admin_claims$
 DECLARE
   v_user_id text := current_setting('clyvora.test.admin_a');
@@ -1104,7 +1174,7 @@ SELECT extensions.ok(
   AND NOT public.has_organization_permission(
     current_setting('clyvora.test.org_a')::uuid, 'memberships:manage'
   ),
-  'Admin can manage operations and organization settings but not memberships'
+  'An Admin can perform explicitly granted operations but still cannot manage memberships'
 );
 SELECT extensions.lives_ok(
   $$INSERT INTO public.tasks (
@@ -1124,7 +1194,7 @@ SELECT extensions.is(
     current_setting('clyvora.test.project_destination')::uuid
   ),
   current_setting('clyvora.test.task_standalone')::uuid,
-  'An admin can transfer a standalone task within the tenant'
+  'An individually authorized Admin can transfer a standalone task within the tenant'
 );
 SELECT extensions.is(
   (SELECT project_id FROM public.tasks
@@ -1132,6 +1202,21 @@ SELECT extensions.is(
   current_setting('clyvora.test.project_destination')::uuid,
   'The authorized transfer updates the task project'
 );
+RESET ROLE;
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND project_id = current_setting('clyvora.test.project_destination')::uuid
+     AND task_id = current_setting('clyvora.test.task_standalone')::uuid
+     AND actor_user_id = current_setting('clyvora.test.admin_a')::uuid
+     AND event_type = 'project_changed'
+     AND old_value = current_setting('clyvora.test.project_source')
+     AND new_value = current_setting('clyvora.test.project_destination')),
+  1::bigint,
+  'Task project transfers record the persisted source and destination once'
+);
+SET LOCAL ROLE authenticated;
 SELECT extensions.throws_ok(
   $$SELECT public.reassign_task(
       current_setting('clyvora.test.task_assigned')::uuid,
@@ -1473,6 +1558,31 @@ SELECT extensions.throws_ok(
 );
 
 RESET ROLE;
+DO $phase7_contributor_comment_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase7_contributor_comment_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.lives_ok(
+  $$INSERT INTO public.task_comments
+      (organization_id, project_id, task_id, body)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_child')::uuid,
+      'Viewer cannot modify own comment'
+    )$$,
+  'A Contributor can add a comment before becoming a Viewer'
+);
+RESET ROLE;
 DO $owner_a_viewer_setup_claims$
 DECLARE
   v_user_id text := current_setting('clyvora.test.owner_a');
@@ -1515,6 +1625,40 @@ SELECT extensions.is(
   0::bigint,
   'A Viewer cannot modify a task even when it is assigned to them'
 );
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_comments
+      (organization_id, project_id, task_id, body)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_child')::uuid,
+      'Viewer cannot post comments'
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'A Viewer cannot insert task comments'
+);
+WITH updated AS (
+  UPDATE public.task_comments
+  SET body = 'Viewer modified own comment'
+  WHERE body = 'Viewer cannot modify own comment'
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  0::bigint,
+  'A Viewer cannot edit their existing comments'
+);
+WITH deleted AS (
+  DELETE FROM public.task_comments
+  WHERE body = 'Viewer cannot modify own comment'
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM deleted),
+  0::bigint,
+  'A Viewer cannot delete their existing comments'
+);
 RESET ROLE;
 DO $owner_a_viewer_restore_claims$
 DECLARE
@@ -1534,6 +1678,8 @@ SET project_role = 'contributor'
 WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
   AND project_id = current_setting('clyvora.test.project_source')::uuid
   AND user_id = current_setting('clyvora.test.member_a')::uuid;
+DELETE FROM public.task_comments
+WHERE body = 'Viewer cannot modify own comment';
 
 RESET ROLE;
 DO $member_self_escalation_claims$
@@ -1953,6 +2099,30 @@ BEGIN
 END;
 $owner_assign_team_leader_claims$;
 SET LOCAL ROLE authenticated;
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'employees:manage',
+  'default'
+);
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'projects:manage',
+  'default'
+);
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'tasks:manage',
+  'default'
+);
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'organization:manage',
+  'default'
+);
 SELECT extensions.lives_ok(
   $$SELECT public.set_organization_member_role(
       current_setting('clyvora.test.org_a')::uuid,
@@ -2173,6 +2343,51 @@ SELECT extensions.is(
   'team_leader'::text,
   'Demoting a Team Leader preserves independent project_role including team_leader'
 );
+DO $phase7_demoted_team_leader_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.admin_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase7_demoted_team_leader_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.ok(
+  NOT public.can_manage_project_tasks(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid
+  )
+  AND NOT public.can_coordinate_project(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid
+  )
+  AND NOT public.can_manage_project_membership(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid,
+    current_setting('clyvora.test.orphan')::uuid,
+    'contributor',
+    'viewer'
+  ),
+  'A demoted Team Leader keeps the project role but loses Team Leader management permissions'
+);
+RESET ROLE;
+DO $phase7_restore_owner_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase7_restore_owner_claims$;
+SET LOCAL ROLE authenticated;
 SELECT extensions.lives_ok(
   $$SELECT public.set_organization_member_role(
       current_setting('clyvora.test.org_a')::uuid,
@@ -2254,7 +2469,7 @@ SELECT extensions.ok(
     'public.revoke_organization_invitation(uuid, uuid)',
     'EXECUTE'
   )
-  AND NOT pg_catalog.has_function_privilege(
+  AND pg_catalog.has_function_privilege(
     'anon',
     'public.get_organization_invitation(text)',
     'EXECUTE'
@@ -2264,7 +2479,7 @@ SELECT extensions.ok(
     'public.accept_organization_invitation(text)',
     'EXECUTE'
   ),
-  'Invitation creation and existing-account helpers are restricted to service_role while inspection, acceptance, and revocation remain authenticated-only'
+  'Invitation writes remain restricted while token-based preview and authenticated acceptance are separately permitted'
 );
 
 SELECT pg_catalog.set_config(
@@ -2328,6 +2543,17 @@ SELECT extensions.is(
 );
 
 RESET ROLE;
+SET LOCAL ROLE anon;
+SELECT extensions.is(
+  (SELECT invited_email
+   FROM public.get_organization_invitation(
+     current_setting('clyvora.test.invitation_token')
+   )),
+  current_setting('clyvora.test.orphan_email'),
+  'An unauthenticated invitee can validate and preview a tokenized invitation'
+);
+
+RESET ROLE;
 SET LOCAL ROLE service_role;
 SELECT extensions.throws_ok(
   $$SELECT * FROM public.create_organization_invitation(
@@ -2381,13 +2607,13 @@ BEGIN
 END;
 $wrong_invitation_account_claims$;
 SET LOCAL ROLE authenticated;
-SELECT extensions.throws_ok(
-  $$SELECT * FROM public.get_organization_invitation(
-      current_setting('clyvora.test.invitation_token')
-    )$$,
-  '42501'::char(5),
-  NULL::text,
-  'An account other than the invited email cannot inspect an invitation'
+SELECT extensions.is(
+  (SELECT invited_email
+   FROM public.get_organization_invitation(
+     current_setting('clyvora.test.invitation_token')
+   )),
+  current_setting('clyvora.test.orphan_email'),
+  'A valid one-time invitation token permits a limited preview before sign-in'
 );
 SELECT extensions.throws_ok(
   $$SELECT public.accept_organization_invitation(
@@ -2460,6 +2686,14 @@ SELECT extensions.throws_ok(
   '42501'::char(5),
   NULL::text,
   'An accepted invitation cannot be replayed'
+);
+SELECT extensions.throws_ok(
+  $$SELECT * FROM public.get_organization_invitation(
+      current_setting('clyvora.test.invitation_token')
+    )$$,
+  '42501'::char(5),
+  'This invitation has already been accepted.'::text,
+  'A consumed invitation clearly reports that it was already accepted'
 );
 
 -- ── OAuth / password-setup account-state tests ───────────────────────────────
@@ -2758,7 +2992,7 @@ VALUES (
   '',
   pg_catalog.now(),
   '{"provider":"email","providers":["email"]}'::jsonb,
-  '{}'::jsonb,
+  '{"full_name":"New Invited User"}'::jsonb,
   pg_catalog.now(),
   pg_catalog.now()
 );
@@ -2793,8 +3027,8 @@ SELECT extensions.is(
    FROM public.get_organization_invitation(
      current_setting('clyvora.test.password_invitation_token')
    )),
-  true,
-  'A new account invitation requires password setup'
+  false,
+  'An invited account with a password no longer needs password setup'
 );
 SELECT extensions.is(
   public.accept_organization_invitation(
@@ -2813,6 +3047,13 @@ SELECT extensions.is(
      AND membership.user_id = current_setting('clyvora.test.new_invited_user')::uuid),
   'team_leader'::text,
   'Invitation acceptance grants the selected non-owner organization role'
+);
+SELECT extensions.is(
+  (SELECT display_name
+   FROM public.profiles
+   WHERE user_id = current_setting('clyvora.test.new_invited_user')::uuid),
+  'New Invited User'::text,
+  'New invitee name is saved to the organization member profile'
 );
 
 RESET ROLE;
@@ -2970,6 +3211,27 @@ SELECT extensions.ok(
 );
 
 -- B. Manager task cancellation and member block on reopening cancelled tasks.
+RESET ROLE;
+DO $owner_grants_admin_task_management$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$owner_grants_admin_task_management$;
+SET LOCAL ROLE authenticated;
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'tasks:manage',
+  'grant'
+);
+RESET ROLE;
 DO $admin_cancel_task_claims$
 DECLARE
   v_user_id text := current_setting('clyvora.test.admin_a');
@@ -3144,8 +3406,8 @@ SELECT extensions.throws_ok(
       current_setting('clyvora.test.revoked_invitation_token')
     )$$,
   '42501'::char(5),
-  NULL::text,
-  'A revoked invitation cannot be inspected'
+  'This invitation was revoked by the organization.'::text,
+  'A revoked invitation is clearly identified and cannot be inspected'
 );
 SELECT extensions.throws_ok(
   $$SELECT public.accept_organization_invitation(
@@ -3170,13 +3432,13 @@ BEGIN
 END;
 $unconfirmed_invitee_claims$;
 SET LOCAL ROLE authenticated;
-SELECT extensions.throws_ok(
-  $$SELECT * FROM public.get_organization_invitation(
-      current_setting('clyvora.test.unconfirmed_token')
-    )$$,
-  '42501'::char(5),
-  NULL::text,
-  'An unconfirmed account cannot inspect an invitation'
+SELECT extensions.is(
+  (SELECT invited_email
+   FROM public.get_organization_invitation(
+     current_setting('clyvora.test.unconfirmed_token')
+   )),
+  'unconfirmed-invite@example.test',
+  'An unconfirmed account may preview but cannot accept an invitation'
 );
 SELECT extensions.throws_ok(
   $$SELECT public.accept_organization_invitation(
@@ -3212,8 +3474,8 @@ SELECT extensions.throws_ok(
       current_setting('clyvora.test.expired_token')
     )$$,
   '42501'::char(5),
-  NULL::text,
-  'An expired invitation cannot be inspected'
+  'This invitation has expired.'::text,
+  'An expired invitation is clearly identified and cannot be inspected'
 );
 SELECT extensions.throws_ok(
   $$SELECT public.accept_organization_invitation(
@@ -3276,6 +3538,1789 @@ SELECT extensions.throws_ok(
   NULL::text,
   'Organization creation rejects exceeding the hourly rate limit'
 );
+
+-- ── E. Task comments, activity, and dependency schema tests ──────────────────
+-- These tests run as the owner of org_a who is already authenticated.
+RESET ROLE;
+DO $phase6_comment_test_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_comment_test_claims$;
+SET LOCAL ROLE authenticated;
+
+-- RLS enabled on new tables
+SELECT extensions.ok(
+  (
+    SELECT pg_catalog.bool_and(relation.relrowsecurity)
+    FROM pg_catalog.pg_class AS relation
+    JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+    WHERE namespace.nspname = 'public'
+      AND relation.relname = ANY (ARRAY[
+        'task_comments', 'task_activity', 'task_dependencies',
+        'task_dependency_project_locks'
+      ])
+  ),
+  'RLS is enabled on task comments, activity, dependencies, and lock rows'
+);
+SELECT extensions.ok(
+  NOT pg_catalog.has_table_privilege(
+    'authenticated', 'public.task_activity', 'INSERT'
+  )
+  AND NOT pg_catalog.has_table_privilege(
+    'authenticated', 'public.task_activity', 'UPDATE'
+  )
+  AND NOT pg_catalog.has_table_privilege(
+    'authenticated', 'public.task_activity', 'DELETE'
+  )
+  AND NOT pg_catalog.has_function_privilege(
+    'authenticated', 'public.audit_task_mutation()', 'EXECUTE'
+  )
+  AND NOT pg_catalog.has_function_privilege(
+    'authenticated', 'public.audit_task_comment_mutation()', 'EXECUTE'
+  ),
+  'Authenticated clients can read activity but cannot write rows or invoke audit triggers'
+);
+
+-- Owner can insert a comment on a task they can read
+SELECT extensions.lives_ok(
+  $$INSERT INTO public.task_comments
+      (organization_id, project_id, task_id, body)
+    SELECT
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_root')::uuid,
+      'First comment on root task'$$,
+  'An authorized project member can add a comment using authenticated authorship'
+);
+SELECT extensions.is(
+  (SELECT user_id
+   FROM public.task_comments
+   WHERE body = 'First comment on root task'),
+  current_setting('clyvora.test.owner_a')::uuid,
+  'Comment authorship defaults to the current authenticated user'
+);
+
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_comments
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_root')::uuid),
+  1::bigint,
+  'The inserted comment is readable by the author'
+);
+
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_root')::uuid
+     AND event_type = 'comment_added'),
+  1::bigint,
+  'A task comment creates exactly one database-generated activity row'
+);
+
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_root')::uuid
+     AND event_type = 'created'
+     AND new_value = 'Hierarchy root'),
+  1::bigint,
+  'Task creation is audited exactly once from the inserted task row'
+);
+
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_root')::uuid
+     AND actor_user_id = current_setting('clyvora.test.owner_a')::uuid
+     AND event_type = 'comment_added'
+     AND new_value = 'First comment on root task'),
+  1::bigint,
+  'Comment activity uses the authenticated actor and persisted comment body'
+);
+UPDATE public.task_comments
+SET body = 'Edited root task comment'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND task_id = current_setting('clyvora.test.task_root')::uuid
+  AND user_id = current_setting('clyvora.test.owner_a')::uuid;
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_root')::uuid
+     AND actor_user_id = current_setting('clyvora.test.owner_a')::uuid
+     AND event_type = 'comment_edited'
+     AND old_value = 'First comment on root task'
+     AND new_value = 'Edited root task comment'),
+  1::bigint,
+  'Comment edits are audited from persisted comment values'
+);
+
+-- Task activity is captured from the actual old/new row images.
+UPDATE public.tasks
+SET title = 'Audited standalone task',
+    status = 'in_progress'
+WHERE id = current_setting('clyvora.test.task_standalone')::uuid;
+
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_standalone')::uuid
+     AND actor_user_id = current_setting('clyvora.test.owner_a')::uuid
+     AND event_type = 'title_changed'
+     AND old_value = 'Standalone task'
+     AND new_value = 'Audited standalone task'),
+  1::bigint,
+  'Task title audit values come from the persisted task update'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_standalone')::uuid
+     AND event_type = 'status_changed'
+     AND old_value = 'todo'
+     AND new_value = 'in_progress'),
+  1::bigint,
+  'Task status changes are captured once by the database trigger'
+);
+
+-- Deleted task audit rows survive after the task row is removed.
+DO $task_delete_audit_test$
+DECLARE
+  v_task_id uuid;
+BEGIN
+  INSERT INTO public.tasks (
+    organization_id, project_id, title
+  )
+  VALUES (
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid,
+    'Task deletion audit test'
+  )
+  RETURNING id INTO v_task_id;
+  PERFORM set_config('clyvora.test.task_delete_audit', v_task_id::text, true);
+  DELETE FROM public.tasks WHERE id = v_task_id;
+END;
+$task_delete_audit_test$;
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_delete_audit')::uuid
+     AND event_type = 'deleted'
+     AND old_value = 'Task deletion audit test'),
+  1::bigint,
+  'Task deletion activity remains after task deletion'
+);
+
+-- Authenticated clients cannot insert activity rows directly
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_activity
+      (organization_id, project_id, task_id, actor_user_id, event_type)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_root')::uuid,
+      current_setting('clyvora.test.owner_a')::uuid,
+      'created'
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'Authenticated clients cannot insert task_activity rows directly'
+);
+SELECT extensions.ok(
+  pg_catalog.to_regprocedure(
+    'public.log_task_activity(uuid,uuid,uuid,text,text,text)'
+  ) IS NULL,
+  'The caller-controlled activity logger is no longer available'
+);
+
+-- Task dependency can be created between two tasks in the same project
+SELECT extensions.lives_ok(
+  $$INSERT INTO public.task_dependencies
+      (organization_id, project_id, task_id, depends_on_id)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_assigned')::uuid,
+      current_setting('clyvora.test.task_root')::uuid
+    )$$,
+  'A task manager can create a dependency between two tasks in the same project'
+);
+
+-- Self-dependency is rejected by CHECK constraint
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_dependencies
+      (organization_id, project_id, task_id, depends_on_id)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_root')::uuid,
+      current_setting('clyvora.test.task_root')::uuid
+    )$$,
+  '23514'::char(5),
+  NULL::text,
+  'A task cannot depend on itself'
+);
+
+-- A direct two-task cycle is rejected.
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_dependencies
+      (organization_id, project_id, task_id, depends_on_id)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_root')::uuid,
+      current_setting('clyvora.test.task_assigned')::uuid
+    )$$,
+  '23514'::char(5),
+  NULL::text,
+  'A direct dependency cycle is rejected'
+);
+
+SELECT extensions.lives_ok(
+  $$INSERT INTO public.task_dependencies
+      (organization_id, project_id, task_id, depends_on_id)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_child')::uuid,
+      current_setting('clyvora.test.task_assigned')::uuid
+    )$$,
+  'A valid edge in an indirect dependency chain is accepted'
+);
+
+-- task_assigned -> task_root; task_child -> task_assigned.
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_dependencies
+      (organization_id, project_id, task_id, depends_on_id)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_root')::uuid,
+      current_setting('clyvora.test.task_child')::uuid
+    )$$,
+  '23514'::char(5),
+  NULL::text,
+  'An indirect dependency cycle is rejected'
+);
+
+-- Cross-project dependency is rejected by composite FK
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_dependencies
+      (organization_id, project_id, task_id, depends_on_id)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_root')::uuid,
+      current_setting('clyvora.test.task_destination_parent')::uuid
+    )$$,
+  '23503'::char(5),
+  NULL::text,
+  'A task dependency cannot reference a task in a different project'
+);
+
+-- Non-manager cannot create dependency (tasks_manage RLS policy)
+RESET ROLE;
+DO $phase6_member_dep_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_member_dep_claims$;
+SET LOCAL ROLE authenticated;
+
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_dependencies
+      (organization_id, project_id, task_id, depends_on_id)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_assigned')::uuid,
+      current_setting('clyvora.test.task_standalone')::uuid
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'An Employee cannot create task dependencies'
+);
+
+-- Cross-organization comment attempt is rejected
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_comments
+      (organization_id, project_id, task_id, user_id, body)
+    VALUES (
+      current_setting('clyvora.test.org_b')::uuid,
+      current_setting('clyvora.test.project_b')::uuid,
+      current_setting('clyvora.test.task_b')::uuid,
+      current_setting('clyvora.test.member_a')::uuid,
+      'Cross-org comment attempt'
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'A member cannot comment on tasks in another organization'
+);
+
+SELECT extensions.throws_ok(
+  $$SELECT public.log_task_activity(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_root')::uuid,
+      'deleted',
+      NULL,
+      'Forged deletion'
+    )$$,
+  '42883'::char(5),
+  NULL::text,
+  'Authenticated clients cannot invoke the removed caller-controlled logger'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_destination_parent')::uuid),
+  0::bigint,
+  'A project member cannot read activity for a task outside their project'
+);
+
+SELECT extensions.lives_ok(
+  $$INSERT INTO public.task_comments
+      (organization_id, project_id, task_id, user_id, body)
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid,
+      current_setting('clyvora.test.task_root')::uuid,
+      current_setting('clyvora.test.member_a')::uuid,
+      'Former project member comment'
+    )$$,
+  'A project member can create a comment before access is revoked'
+);
+
+-- Role-specific task management: organization Owner, individually authorized
+-- Admin, project Owner, project Manager, and assigned Team Leader can reassign
+-- tasks. Contributors and Viewers cannot use the management path.
+RESET ROLE;
+INSERT INTO public.organization_memberships (organization_id, user_id, role_id)
+SELECT
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.orphan')::uuid,
+  role.id
+FROM public.organization_roles AS role
+WHERE role.organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND role.role_key = 'member'
+ON CONFLICT (organization_id, user_id) DO NOTHING;
+INSERT INTO public.project_memberships (
+  organization_id, project_id, user_id, project_role
+)
+VALUES (
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.project_source')::uuid,
+  current_setting('clyvora.test.orphan')::uuid,
+  'manager'
+);
+UPDATE public.project_memberships
+SET project_role = 'owner'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.member_a')::uuid;
+
+DO $phase6_owner_reassignment_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_owner_reassignment_claims$;
+SET LOCAL ROLE authenticated;
+WITH updated AS (
+  UPDATE public.tasks
+  SET assignee_user_id = current_setting('clyvora.test.admin_a')::uuid
+  WHERE id = current_setting('clyvora.test.task_assigned')::uuid
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  1::bigint,
+  'Organization Owner can reassign a task'
+);
+
+RESET ROLE;
+DO $phase6_admin_reassignment_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.admin_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_admin_reassignment_claims$;
+SET LOCAL ROLE authenticated;
+WITH updated AS (
+  UPDATE public.tasks
+  SET assignee_user_id = current_setting('clyvora.test.member_a')::uuid
+  WHERE id = current_setting('clyvora.test.task_assigned')::uuid
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  1::bigint,
+  'Organization Admin can reassign a task'
+);
+
+RESET ROLE;
+DO $phase6_demote_admin_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_demote_admin_claims$;
+SET LOCAL ROLE authenticated;
+SELECT public.set_organization_member_role(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'member'
+);
+RESET ROLE;
+SET LOCAL ROLE authenticated;
+SELECT public.set_organization_member_permission(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'tasks:manage',
+  'default'
+);
+RESET ROLE;
+UPDATE public.project_memberships
+SET project_role = 'manager'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.orphan')::uuid;
+
+DO $phase6_project_owner_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_project_owner_claims$;
+SET LOCAL ROLE authenticated;
+WITH updated AS (
+  UPDATE public.tasks
+  SET assignee_user_id = current_setting('clyvora.test.orphan')::uuid
+  WHERE id = current_setting('clyvora.test.task_assigned')::uuid
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  1::bigint,
+  'A Project Owner who is an Employee can reassign a task'
+);
+
+RESET ROLE;
+DO $phase6_project_manager_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.orphan');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_project_manager_claims$;
+SET LOCAL ROLE authenticated;
+WITH updated AS (
+  UPDATE public.tasks
+  SET assignee_user_id = current_setting('clyvora.test.member_a')::uuid
+  WHERE id = current_setting('clyvora.test.task_assigned')::uuid
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  1::bigint,
+  'A Project Manager who is an Employee can reassign a task'
+);
+
+RESET ROLE;
+UPDATE public.project_memberships
+SET project_role = 'contributor'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.admin_a')::uuid;
+DO $phase6_contributor_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.admin_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_contributor_claims$;
+SET LOCAL ROLE authenticated;
+WITH updated AS (
+  UPDATE public.tasks
+  SET assignee_user_id = current_setting('clyvora.test.owner_a')::uuid
+  WHERE id = current_setting('clyvora.test.task_assigned')::uuid
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  0::bigint,
+  'A Contributor cannot reassign a task'
+);
+
+RESET ROLE;
+DO $phase6_promote_team_leader_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_promote_team_leader_claims$;
+SET LOCAL ROLE authenticated;
+SELECT public.set_organization_member_role(
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.admin_a')::uuid,
+  'team_leader'
+);
+RESET ROLE;
+UPDATE public.project_memberships
+SET project_role = 'team_leader'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.admin_a')::uuid;
+DO $phase6_team_leader_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.admin_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_team_leader_claims$;
+SET LOCAL ROLE authenticated;
+WITH updated AS (
+  UPDATE public.tasks
+  SET assignee_user_id = current_setting('clyvora.test.owner_a')::uuid
+  WHERE id = current_setting('clyvora.test.task_assigned')::uuid
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  1::bigint,
+  'An organization Team Leader with the project Team Leader role can reassign tasks'
+);
+
+RESET ROLE;
+UPDATE public.project_memberships
+SET project_role = 'viewer'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.admin_a')::uuid;
+SET LOCAL ROLE authenticated;
+WITH updated AS (
+  UPDATE public.tasks
+  SET assignee_user_id = current_setting('clyvora.test.owner_a')::uuid
+  WHERE id = current_setting('clyvora.test.task_assigned')::uuid
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  0::bigint,
+  'A Viewer cannot reassign a task even when their organization role is Team Leader'
+);
+
+-- Revoking project membership removes authorship-only comment mutation access.
+RESET ROLE;
+UPDATE public.project_memberships
+SET project_role = 'contributor'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.member_a')::uuid;
+RESET ROLE;
+DO $phase6_remove_comment_author_access_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_remove_comment_author_access_claims$;
+SET LOCAL ROLE authenticated;
+DELETE FROM public.project_memberships
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.member_a')::uuid;
+RESET ROLE;
+DO $phase6_former_comment_author_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_former_comment_author_claims$;
+SET LOCAL ROLE authenticated;
+WITH updated AS (
+  UPDATE public.task_comments
+  SET body = 'Former member modified comment'
+  WHERE body = 'Former project member comment'
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM updated),
+  0::bigint,
+  'A former project member cannot edit their comment'
+);
+WITH deleted AS (
+  DELETE FROM public.task_comments
+  WHERE body = 'Former project member comment'
+  RETURNING id
+)
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*) FROM deleted),
+  0::bigint,
+  'A former project member cannot delete their comment'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_comments
+   WHERE body = 'Former project member comment'),
+  0::bigint,
+  'A former project member cannot read comments after project access is revoked'
+);
+
+RESET ROLE;
+DO $phase6_owner_delete_comment_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_owner_delete_comment_claims$;
+SET LOCAL ROLE authenticated;
+DELETE FROM public.task_comments
+WHERE body = 'Former project member comment';
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND task_id = current_setting('clyvora.test.task_root')::uuid
+     AND actor_user_id = current_setting('clyvora.test.owner_a')::uuid
+     AND event_type = 'comment_deleted'
+     AND old_value = 'Former project member comment'),
+  1::bigint,
+  'Authorized comment deletion is audited by the database trigger'
+);
+
+RESET ROLE;
+SELECT extensions.ok(
+  EXISTS (
+    SELECT 1
+    FROM storage.buckets
+    WHERE id = 'task-attachments'
+      AND public = false
+      AND file_size_limit = 10485760
+      AND allowed_mime_types @> ARRAY['application/pdf']::text[]
+      AND allowed_mime_types @> ARRAY['image/png']::text[]
+  ),
+  'Task attachments use a private bucket with a server-side size and MIME allowlist'
+);
+SELECT extensions.ok(
+  (
+    SELECT relrowsecurity
+    FROM pg_catalog.pg_class
+    WHERE oid = 'storage.objects'::regclass
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_policies
+    WHERE schemaname = 'storage'
+      AND tablename = 'objects'
+      AND policyname = 'task_attachments_storage_read'
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_policies
+    WHERE schemaname = 'storage'
+      AND tablename = 'objects'
+      AND policyname = 'task_attachments_storage_insert'
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_policies
+    WHERE schemaname = 'storage'
+      AND tablename = 'objects'
+      AND policyname = 'task_attachments_storage_delete'
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_trigger
+    WHERE tgrelid = 'storage.objects'::regclass
+      AND tgname = 'task_attachments_storage_cleanup'
+      AND NOT tgisinternal
+  ),
+  'Storage access has task-scoped RLS policies and metadata cleanup on object deletion'
+);
+
+INSERT INTO public.project_memberships (
+  organization_id, project_id, user_id, project_role
+)
+VALUES (
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.project_source')::uuid,
+  current_setting('clyvora.test.member_a')::uuid,
+  'contributor'
+);
+SET LOCAL ROLE authenticated;
+UPDATE public.tasks
+SET assignee_user_id = current_setting('clyvora.test.member_a')::uuid
+WHERE id = current_setting('clyvora.test.task_assigned')::uuid;
+RESET ROLE;
+DO $phase6_attachment_assignee_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_attachment_assignee_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.ok(
+  public.can_upload_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid,
+    current_setting('clyvora.test.task_assigned')::uuid
+  ),
+  'An assigned Employee with tasks:update_assigned can upload to their task'
+);
+RESET ROLE;
+UPDATE public.project_memberships
+SET project_role = 'viewer'
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.member_a')::uuid;
+SET LOCAL ROLE authenticated;
+SELECT extensions.ok(
+  NOT public.can_upload_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid,
+    current_setting('clyvora.test.task_assigned')::uuid
+  ),
+  'An assigned Viewer cannot upload task attachments'
+);
+RESET ROLE;
+UPDATE public.tasks
+SET assignee_user_id = current_setting('clyvora.test.owner_a')::uuid
+WHERE id = current_setting('clyvora.test.task_assigned')::uuid;
+DELETE FROM public.project_memberships
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND project_id = current_setting('clyvora.test.project_source')::uuid
+  AND user_id = current_setting('clyvora.test.member_a')::uuid;
+
+DO $task_attachment_seed_object$
+DECLARE
+  v_path text := pg_catalog.format(
+    '%s/%s/%s',
+    current_setting('clyvora.test.org_a'),
+    current_setting('clyvora.test.task_standalone'),
+    gen_random_uuid()
+  );
+  v_owner uuid := current_setting('clyvora.test.owner_a')::uuid;
+BEGIN
+  PERFORM set_config('clyvora.test.attachment_path', v_path, true);
+  INSERT INTO storage.objects (
+    bucket_id, name, owner, owner_id, metadata
+  )
+  VALUES (
+    'task-attachments',
+    v_path,
+    v_owner,
+    v_owner::text,
+    pg_catalog.jsonb_build_object('size', '128', 'mimetype', 'application/pdf')
+  );
+END;
+$task_attachment_seed_object$;
+
+DO $phase6_attachment_owner_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_attachment_owner_claims$;
+SET LOCAL ROLE authenticated;
+
+SELECT extensions.ok(
+  public.can_read_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_destination')::uuid,
+    current_setting('clyvora.test.task_standalone')::uuid
+  )
+  AND public.can_upload_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_destination')::uuid,
+    current_setting('clyvora.test.task_standalone')::uuid
+  ),
+  'An organization Owner can read and upload task attachments in the authorized project'
+);
+SELECT extensions.ok(
+  NOT public.can_read_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_b')::uuid,
+    current_setting('clyvora.test.task_b')::uuid
+  )
+  AND NOT public.can_upload_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_b')::uuid,
+    current_setting('clyvora.test.task_b')::uuid
+  )
+  AND NOT public.task_attachment_storage_access(
+    'not-a-uuid/' || current_setting('clyvora.test.task_standalone') || '/bad-path',
+    'read'
+  ),
+  'Attachment authorization rejects cross-organization tasks and malformed paths'
+);
+SELECT extensions.ok(
+  NOT public.task_attachment_storage_access(
+    current_setting('clyvora.test.attachment_path'),
+    'read'
+  ),
+  'An uploaded but unregistered Storage object is not downloadable'
+);
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_attachments (
+      organization_id, project_id, task_id, storage_path,
+      file_name, mime_type, file_size
+    )
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_destination')::uuid,
+      current_setting('clyvora.test.task_standalone')::uuid,
+      current_setting('clyvora.test.org_a') || '/' ||
+        current_setting('clyvora.test.task_standalone') || '/missing-object',
+      'missing.pdf',
+      'application/pdf',
+      128
+    )$$,
+  '23503'::char(5),
+  NULL::text,
+  'Attachment metadata cannot be forged without an uploaded Storage object'
+);
+SELECT extensions.throws_ok(
+  $$INSERT INTO public.task_attachments (
+      organization_id, project_id, task_id, storage_path,
+      file_name, mime_type, file_size
+    )
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_destination')::uuid,
+      current_setting('clyvora.test.task_standalone')::uuid,
+      current_setting('clyvora.test.attachment_path'),
+      'wrong-size.pdf',
+      'application/pdf',
+      127
+    )$$,
+  '23514'::char(5),
+  NULL::text,
+  'Attachment metadata cannot claim a different file size than Storage recorded'
+);
+SELECT extensions.lives_ok(
+  $$INSERT INTO public.task_attachments (
+      organization_id, project_id, task_id, storage_path,
+      file_name, mime_type, file_size
+    )
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_destination')::uuid,
+      current_setting('clyvora.test.task_standalone')::uuid,
+      current_setting('clyvora.test.attachment_path'),
+      'specification.pdf',
+      'application/pdf',
+      128
+    )$$,
+  'An authorized task manager can register a file with matching Storage metadata'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_attachments
+   WHERE storage_path = current_setting('clyvora.test.attachment_path')),
+  1::bigint,
+  'Attachment metadata is visible to an authorized task reader'
+);
+SELECT extensions.ok(
+  public.task_attachment_storage_access(
+    current_setting('clyvora.test.attachment_path'),
+    'read'
+  )
+  AND public.task_attachment_storage_access(
+    current_setting('clyvora.test.attachment_path'),
+    'delete'
+  ),
+  'Storage download and deletion checks authorize the current task manager'
+);
+SELECT extensions.throws_ok(
+  $$DELETE FROM public.task_attachments
+    WHERE storage_path = current_setting('clyvora.test.attachment_path')$$,
+  '42501'::char(5),
+  NULL::text,
+  'Authenticated clients cannot delete attachment metadata without deleting its Storage object'
+);
+SELECT extensions.throws_ok(
+  $$DELETE FROM public.tasks
+    WHERE id = current_setting('clyvora.test.task_standalone')::uuid$$,
+  '23503'::char(5),
+  NULL::text,
+  'Task deletion is blocked until its attachment object and metadata are cleaned up'
+);
+SELECT extensions.is(
+  public.reassign_task(
+    current_setting('clyvora.test.task_standalone')::uuid,
+    current_setting('clyvora.test.project_source')::uuid
+  ),
+  current_setting('clyvora.test.task_standalone')::uuid,
+  'A task with attachments can still be transferred between authorized projects'
+);
+SELECT extensions.is(
+  (SELECT project_id FROM public.task_attachments
+   WHERE storage_path = current_setting('clyvora.test.attachment_path')),
+  current_setting('clyvora.test.project_source')::uuid,
+  'Attachment metadata follows a task project transfer without changing its storage key'
+);
+SELECT extensions.ok(
+  public.task_attachment_storage_access(
+    current_setting('clyvora.test.attachment_path'),
+    'read'
+  ),
+  'Storage authorization resolves the task project after a project transfer'
+);
+
+RESET ROLE;
+DO $phase6_attachment_former_member_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_attachment_former_member_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.ok(
+  NOT public.can_read_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid,
+    current_setting('clyvora.test.task_standalone')::uuid
+  )
+  AND NOT public.can_upload_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid,
+    current_setting('clyvora.test.task_standalone')::uuid
+  )
+  AND NOT public.task_attachment_storage_access(
+    current_setting('clyvora.test.attachment_path'),
+    'read'
+  )
+  AND NOT public.task_attachment_storage_access(
+    current_setting('clyvora.test.attachment_path'),
+    'delete'
+  ),
+  'A former project member cannot read, upload, download, or delete task attachments'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_attachments
+   WHERE storage_path = current_setting('clyvora.test.attachment_path')),
+  0::bigint,
+  'Former project members cannot read attachment metadata'
+);
+
+RESET ROLE;
+DO $phase6_attachment_cleanup_unauthorized_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_attachment_cleanup_unauthorized_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.throws_ok(
+  $$SELECT public.begin_project_attachment_cleanup(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'A former project member cannot start attachment cleanup'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.delete_project_after_attachment_cleanup(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'A former project member cannot invoke project deletion'
+);
+
+RESET ROLE;
+DO $phase6_attachment_cleanup_owner_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase6_attachment_cleanup_owner_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.lives_ok(
+  $$SELECT public.begin_project_attachment_cleanup(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid
+    )$$,
+  'An authorized project owner can lock attachment uploads before deletion'
+);
+SELECT extensions.ok(
+  NOT public.can_upload_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.project_source')::uuid,
+    current_setting('clyvora.test.task_standalone')::uuid
+  )
+  AND NOT public.task_attachment_storage_access(
+    current_setting('clyvora.test.attachment_path'),
+    'upload'
+  ),
+  'Attachment uploads are rejected after project cleanup is locked'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.delete_project_after_attachment_cleanup(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.project_source')::uuid
+    )$$,
+  '23503'::char(5),
+  NULL::text,
+  'Project deletion is blocked while task attachments remain in Storage'
+);
+
+RESET ROLE;
+SELECT pg_catalog.set_config('storage.allow_delete_query', 'true', true);
+DELETE FROM storage.objects
+WHERE bucket_id = 'task-attachments'
+  AND name = current_setting('clyvora.test.attachment_path');
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_attachments
+   WHERE storage_path = current_setting('clyvora.test.attachment_path')),
+  0::bigint,
+  'Storage object deletion removes its attachment metadata in the same transaction'
+);
+
+RESET ROLE;
+CREATE TEMP TABLE phase7_task_role_matrix (
+  organization_role text NOT NULL,
+  project_role text NOT NULL,
+  allowed boolean NOT NULL,
+  expected boolean NOT NULL
+);
+DO $phase7_task_role_matrix$
+DECLARE
+  v_org_id uuid := current_setting('clyvora.test.org_a')::uuid;
+  v_user_id uuid := current_setting('clyvora.test.member_a')::uuid;
+  v_owner_id uuid := current_setting('clyvora.test.owner_a')::uuid;
+  v_project_id uuid;
+  v_org_role text;
+  v_project_role text;
+  v_role_id uuid;
+  v_expected boolean;
+  v_employee_owner_id uuid;
+BEGIN
+  INSERT INTO public.projects (organization_id, name)
+  VALUES (v_org_id, 'Phase 7 role matrix')
+  RETURNING id INTO v_project_id;
+  PERFORM set_config('clyvora.test.phase7_matrix_project', v_project_id::text, true);
+
+  INSERT INTO public.project_memberships (
+    organization_id, project_id, user_id, project_role
+  )
+  VALUES (v_org_id, v_project_id, v_user_id, 'contributor');
+
+  SELECT employee.id INTO v_employee_owner_id
+  FROM public.employees AS employee
+  WHERE employee.organization_id = v_org_id
+    AND employee.user_id = v_owner_id;
+  PERFORM set_config(
+    'clyvora.test.employee_owner', v_employee_owner_id::text, true
+  );
+
+  SELECT role.id INTO v_role_id
+  FROM public.organization_roles AS role
+  WHERE role.organization_id = v_org_id
+    AND role.role_key = 'member';
+  UPDATE public.organization_memberships
+  SET role_id = v_role_id
+  WHERE organization_id = v_org_id
+    AND user_id = v_owner_id;
+
+  FOR v_org_role IN
+    SELECT pg_catalog.unnest(
+      ARRAY['owner', 'admin', 'manager', 'team_leader', 'member']::text[]
+    )
+  LOOP
+    SELECT role.id INTO v_role_id
+    FROM public.organization_roles AS role
+    WHERE role.organization_id = v_org_id
+      AND role.role_key = v_org_role;
+    UPDATE public.organization_memberships
+    SET role_id = v_role_id
+    WHERE organization_id = v_org_id
+      AND user_id = v_user_id;
+
+    FOR v_project_role IN
+      SELECT pg_catalog.unnest(
+        CASE
+          WHEN v_org_role = 'team_leader' THEN
+            ARRAY['owner', 'manager', 'team_leader', 'contributor', 'viewer']::text[]
+          ELSE
+            ARRAY['owner', 'manager', 'contributor', 'viewer']::text[]
+        END
+      )
+    LOOP
+      UPDATE public.project_memberships
+      SET project_role = v_project_role
+      WHERE organization_id = v_org_id
+        AND project_id = v_project_id
+        AND user_id = v_user_id;
+
+      PERFORM set_config('request.jwt.claim.sub', v_user_id::text, true);
+      PERFORM set_config(
+        'request.jwt.claims',
+        pg_catalog.jsonb_build_object(
+          'sub', v_user_id, 'role', 'authenticated'
+        )::text,
+        true
+      );
+
+      v_expected :=
+        v_org_role = 'owner'
+        OR v_project_role IN ('owner', 'manager')
+        OR (
+          v_org_role = 'team_leader'
+          AND v_project_role = 'team_leader'
+        );
+      INSERT INTO phase7_task_role_matrix (
+        organization_role, project_role, allowed, expected
+      )
+      VALUES (
+        v_org_role,
+        v_project_role,
+        public.can_manage_project_tasks(v_org_id, v_project_id),
+        v_expected
+      );
+    END LOOP;
+  END LOOP;
+
+  SELECT role.id INTO v_role_id
+  FROM public.organization_roles AS role
+  WHERE role.organization_id = v_org_id
+    AND role.role_key = 'member';
+  UPDATE public.organization_memberships
+  SET role_id = v_role_id
+  WHERE organization_id = v_org_id
+    AND user_id = v_user_id;
+
+  SELECT role.id INTO v_role_id
+  FROM public.organization_roles AS role
+  WHERE role.organization_id = v_org_id
+    AND role.role_key = 'owner';
+  UPDATE public.organization_memberships
+  SET role_id = v_role_id
+  WHERE organization_id = v_org_id
+    AND user_id = v_owner_id;
+
+  UPDATE public.project_memberships
+  SET project_role = 'contributor'
+  WHERE organization_id = v_org_id
+    AND project_id = v_project_id
+    AND user_id = v_user_id;
+END;
+$phase7_task_role_matrix$;
+SELECT extensions.ok(
+  (SELECT pg_catalog.count(*) = 21 FROM phase7_task_role_matrix),
+  'Task role matrix includes only the 21 valid organization/project-role pairs'
+);
+SELECT extensions.ok(
+  allowed = expected,
+  pg_catalog.format(
+    'Task management role matrix: organization %s, project %s',
+    organization_role,
+    project_role
+  )
+)
+FROM phase7_task_role_matrix
+ORDER BY organization_role, project_role;
+
+UPDATE public.projects
+SET department_id = current_setting('clyvora.test.department_a')::uuid
+WHERE id = current_setting('clyvora.test.phase7_matrix_project')::uuid;
+UPDATE public.organization_memberships
+SET role_id = (
+  SELECT role.id
+  FROM public.organization_roles AS role
+  WHERE role.organization_id = current_setting('clyvora.test.org_a')::uuid
+    AND role.role_key = 'manager'
+)
+WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+  AND user_id = current_setting('clyvora.test.member_a')::uuid;
+INSERT INTO public.department_management_assignments (
+  organization_id, department_id, user_id, assigned_by
+)
+VALUES (
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.department_a')::uuid,
+  current_setting('clyvora.test.member_a')::uuid,
+  current_setting('clyvora.test.owner_a')::uuid
+);
+DO $phase7_manager_employee_fixtures$
+DECLARE
+  v_org_id uuid := current_setting('clyvora.test.org_a')::uuid;
+  v_department_id uuid := current_setting('clyvora.test.department_a')::uuid;
+  v_linked_employee_id uuid;
+  v_unlinked_employee_id uuid;
+BEGIN
+  INSERT INTO public.employees (
+    organization_id, employee_number, user_id, department_id, first_name, last_name
+  )
+  VALUES (
+    v_org_id, 'PHASE7-LINKED', current_setting('clyvora.test.orphan')::uuid,
+    v_department_id, 'Linked', 'Employee'
+  )
+  RETURNING id INTO v_linked_employee_id;
+  INSERT INTO public.employees (
+    organization_id, employee_number, department_id, first_name, last_name
+  )
+  VALUES (
+    v_org_id, 'PHASE7-UNLINKED', v_department_id, 'Unlinked', 'Employee'
+  )
+  RETURNING id INTO v_unlinked_employee_id;
+
+  PERFORM set_config(
+    'clyvora.test.phase7_linked_employee', v_linked_employee_id::text, true
+  );
+  PERFORM set_config(
+    'clyvora.test.phase7_unlinked_employee', v_unlinked_employee_id::text, true
+  );
+END;
+$phase7_manager_employee_fixtures$;
+DO $phase7_manager_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase7_manager_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.ok(
+  public.can_manage_project_tasks(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.phase7_matrix_project')::uuid
+  )
+  AND public.can_manage_project_membership(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.phase7_matrix_project')::uuid,
+    current_setting('clyvora.test.orphan')::uuid,
+    'contributor',
+    'viewer'
+  ),
+  'A Manager assigned to a project department can manage its tasks and contributor/viewer assignments'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.terminate_employee(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.phase7_linked_employee')::uuid,
+      'PHASE7-LINKED', 'Linked', 'Employee', NULL,
+      current_setting('clyvora.test.department_a')::uuid, NULL, NULL
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'A department Manager cannot revoke a linked member account'
+);
+SELECT extensions.lives_ok(
+  $$SELECT public.terminate_employee(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.phase7_unlinked_employee')::uuid,
+      'PHASE7-UNLINKED', 'Unlinked', 'Employee', NULL,
+      current_setting('clyvora.test.department_a')::uuid, NULL, NULL
+    )$$,
+  'A department Manager can terminate an unlinked employee within their assigned department'
+);
+RESET ROLE;
+SELECT extensions.is(
+  (SELECT employment_status
+   FROM public.employees
+   WHERE id = current_setting('clyvora.test.phase7_unlinked_employee')::uuid),
+  'terminated'::text,
+  'Assigned-department termination preserves the unlinked HR record'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.organization_memberships
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND user_id = current_setting('clyvora.test.orphan')::uuid),
+  1::bigint,
+  'A department Manager cannot remove a linked member through HR termination'
+);
+
+SELECT extensions.ok(
+  NOT pg_catalog.has_column_privilege(
+    'authenticated', 'public.employees', 'user_id', 'UPDATE'
+  ),
+  'Authenticated clients cannot clear employee account links directly'
+);
+INSERT INTO public.project_memberships (
+  organization_id, project_id, user_id, project_role
+)
+VALUES (
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.project_source')::uuid,
+  current_setting('clyvora.test.member_a')::uuid,
+  'contributor'
+)
+ON CONFLICT (organization_id, project_id, user_id)
+DO UPDATE SET project_role = 'contributor';
+UPDATE public.tasks
+SET assignee_user_id = current_setting('clyvora.test.member_a')::uuid
+WHERE id = current_setting('clyvora.test.task_assigned')::uuid;
+UPDATE public.projects
+SET archived_at = pg_catalog.now(),
+    archived_by = current_setting('clyvora.test.member_a')::uuid
+WHERE id = current_setting('clyvora.test.project_source')::uuid;
+INSERT INTO public.department_management_assignments (
+  organization_id, department_id, user_id, assigned_by
+)
+VALUES (
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.department_a')::uuid,
+  current_setting('clyvora.test.orphan')::uuid,
+  current_setting('clyvora.test.member_a')::uuid
+)
+ON CONFLICT (organization_id, department_id, user_id)
+DO UPDATE SET assigned_by = EXCLUDED.assigned_by;
+DO $phase7_attachment_task$
+DECLARE
+  v_task_id uuid;
+BEGIN
+  INSERT INTO public.tasks (
+    organization_id, project_id, assignee_user_id, title
+  )
+  VALUES (
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.phase7_matrix_project')::uuid,
+    current_setting('clyvora.test.member_a')::uuid,
+    'Termination attachment task'
+  )
+  RETURNING id INTO v_task_id;
+  PERFORM set_config(
+    'clyvora.test.termination_attachment_task', v_task_id::text, true
+  );
+END;
+$phase7_attachment_task$;
+INSERT INTO public.organization_invitations (
+  organization_id, invited_email, role_key, token_hash, invited_by
+)
+VALUES (
+  current_setting('clyvora.test.org_a')::uuid,
+  'terminated-' || pg_catalog.gen_random_uuid()::text || '@example.test',
+  'member',
+  pg_catalog.md5(pg_catalog.gen_random_uuid()::text)
+    || pg_catalog.md5(pg_catalog.gen_random_uuid()::text),
+  current_setting('clyvora.test.member_a')::uuid
+);
+INSERT INTO public.task_comments (
+  organization_id, project_id, task_id, user_id, body
+)
+VALUES (
+  current_setting('clyvora.test.org_a')::uuid,
+  current_setting('clyvora.test.project_source')::uuid,
+  current_setting('clyvora.test.task_root')::uuid,
+  current_setting('clyvora.test.member_a')::uuid,
+  'Termination removes former member comment'
+);
+DO $phase7_attachment_path$
+DECLARE
+  v_path text := pg_catalog.format(
+    '%s/%s/%s',
+    current_setting('clyvora.test.org_a'),
+    current_setting('clyvora.test.termination_attachment_task'),
+    pg_catalog.gen_random_uuid()
+  );
+BEGIN
+  PERFORM set_config('clyvora.test.termination_attachment_path', v_path, true);
+  PERFORM set_config(
+    'request.jwt.claim.sub', current_setting('clyvora.test.owner_a'), true
+  );
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object(
+      'sub', current_setting('clyvora.test.owner_a'),
+      'role', 'authenticated'
+    )::text,
+    true
+  );
+  INSERT INTO storage.objects (
+    bucket_id, name, owner, owner_id, metadata
+  )
+  VALUES (
+    'task-attachments',
+    v_path,
+    current_setting('clyvora.test.owner_a')::uuid,
+    current_setting('clyvora.test.owner_a'),
+    pg_catalog.jsonb_build_object('size', '1', 'mimetype', 'application/pdf')
+  );
+  INSERT INTO public.task_attachments (
+    organization_id, project_id, task_id, uploaded_by, storage_path,
+    file_name, mime_type, file_size
+  )
+  VALUES (
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.phase7_matrix_project')::uuid,
+    current_setting('clyvora.test.termination_attachment_task')::uuid,
+    current_setting('clyvora.test.owner_a')::uuid,
+    v_path,
+    'termination-test.pdf',
+    'application/pdf',
+    1
+  );
+END;
+$phase7_attachment_path$;
+
+DO $phase7_owner_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase7_owner_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.lives_ok(
+  $$INSERT INTO public.task_comments (
+      organization_id, project_id, task_id, body
+    )
+    VALUES (
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.phase7_matrix_project')::uuid,
+      current_setting('clyvora.test.termination_attachment_task')::uuid,
+      'Organization Owner can comment without project membership'
+    )$$,
+  'An organization Owner with task-management access can comment without project membership'
+);
+SELECT extensions.throws_ok(
+  $$UPDATE public.employees
+    SET employment_status = 'terminated'
+    WHERE id = current_setting('clyvora.test.employee_owner')::uuid$$,
+  '23514'::char(5),
+  NULL::text,
+  'A direct status update cannot terminate a linked organization member'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.terminate_employee(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.employee_owner')::uuid,
+      'TEST-A-002', 'Owner', 'Alpha', NULL,
+      current_setting('clyvora.test.department_a')::uuid, NULL, NULL
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'An organization Owner must transfer ownership before termination'
+);
+SELECT extensions.throws_ok(
+  $$SELECT public.terminate_employee(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.employee_b')::uuid,
+      'TEST-B-001', 'Owner', 'Beta', NULL,
+      current_setting('clyvora.test.department_a')::uuid, NULL, NULL
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'An organization Owner cannot terminate an employee from another tenant'
+);
+RESET ROLE;
+DO $phase7_employee_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase7_employee_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.throws_ok(
+  $$SELECT public.terminate_employee(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.employee_owner')::uuid,
+      'TEST-A-002', 'Owner', 'Alpha', NULL,
+      current_setting('clyvora.test.department_a')::uuid, NULL, NULL
+    )$$,
+  '42501'::char(5),
+  NULL::text,
+  'An Employee cannot terminate another organization member'
+);
+RESET ROLE;
+DO $phase7_owner_termination_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.owner_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase7_owner_termination_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.lives_ok(
+  $$SELECT public.terminate_employee(
+      current_setting('clyvora.test.org_a')::uuid,
+      current_setting('clyvora.test.employee_a')::uuid,
+      'TEST-A-001', 'Member', 'Alpha',
+      'member-a-' || current_setting('clyvora.test.member_a') || '@example.test',
+      current_setting('clyvora.test.department_a')::uuid, NULL, NULL
+    )$$,
+  'An authorized organization Owner can terminate and deprovision an Employee atomically'
+);
+RESET ROLE;
+SELECT extensions.is(
+  (SELECT employment_status
+   FROM public.employees
+   WHERE id = current_setting('clyvora.test.employee_a')::uuid),
+  'terminated'::text,
+  'Termination preserves the employee record with terminated status'
+);
+SELECT extensions.is(
+  (SELECT user_id
+   FROM public.employees
+   WHERE id = current_setting('clyvora.test.employee_a')::uuid),
+  NULL::uuid,
+  'Termination removes the employee-to-account link'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.organization_memberships
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND user_id = current_setting('clyvora.test.member_a')::uuid),
+  0::bigint,
+  'Termination revokes organization membership'
+);
+SELECT extensions.is(
+  (SELECT assignee_user_id
+   FROM public.tasks
+   WHERE id = current_setting('clyvora.test.task_assigned')::uuid),
+  NULL::uuid,
+  'Termination clears task assignments before project membership removal'
+);
+SELECT extensions.is(
+  (SELECT assignee_user_id
+   FROM public.tasks
+   WHERE id = current_setting('clyvora.test.termination_attachment_task')::uuid),
+  NULL::uuid,
+  'Termination unassigns tasks across all project memberships'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.project_memberships
+   WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+     AND user_id = current_setting('clyvora.test.member_a')::uuid),
+  0::bigint,
+  'Termination removes all project memberships'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_comments
+   WHERE body = 'Termination removes former member comment'),
+  0::bigint,
+  'Termination removes comments through the membership cascade'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_activity
+   WHERE task_id = current_setting('clyvora.test.task_root')::uuid
+     AND event_type = 'comment_deleted'
+     AND old_value = 'Termination removes former member comment'),
+  1::bigint,
+  'Cascaded comment removal is retained in the task audit log'
+);
+SELECT extensions.is(
+  (SELECT archived_by
+   FROM public.projects
+   WHERE id = current_setting('clyvora.test.project_source')::uuid),
+  NULL::uuid,
+  'Termination preserves archived projects while clearing removed-member attribution'
+);
+SELECT extensions.ok(
+  EXISTS (
+    SELECT 1
+    FROM public.organization_invitations
+    WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+      AND invited_by IS NULL
+  ),
+  'Termination preserves invitations and nulls the removed inviter reference'
+);
+SELECT extensions.ok(
+  EXISTS (
+    SELECT 1
+    FROM public.department_management_assignments
+    WHERE organization_id = current_setting('clyvora.test.org_a')::uuid
+      AND user_id = current_setting('clyvora.test.orphan')::uuid
+      AND assigned_by IS NULL
+  ),
+  'Termination preserves department assignments and nulls the removed assigner reference'
+);
+SELECT extensions.ok(
+  EXISTS (
+    SELECT 1
+    FROM public.task_attachments
+    WHERE storage_path = current_setting('clyvora.test.termination_attachment_path')
+  ),
+  'Termination preserves task attachment metadata for authorized project managers'
+);
+DO $phase7_former_member_claims$
+DECLARE
+  v_user_id text := current_setting('clyvora.test.member_a');
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub', v_user_id, true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    pg_catalog.jsonb_build_object('sub', v_user_id, 'role', 'authenticated')::text,
+    true
+  );
+END;
+$phase7_former_member_claims$;
+SET LOCAL ROLE authenticated;
+SELECT extensions.ok(
+  NOT public.has_organization_permission(
+    current_setting('clyvora.test.org_a')::uuid, 'tasks:read'
+  )
+  AND NOT public.can_read_task_attachment(
+    current_setting('clyvora.test.org_a')::uuid,
+    current_setting('clyvora.test.phase7_matrix_project')::uuid,
+    current_setting('clyvora.test.termination_attachment_task')::uuid
+  )
+  AND NOT public.task_attachment_storage_access(
+    current_setting('clyvora.test.termination_attachment_path'), 'read'
+  ),
+  'A terminated former member cannot access task or attachment data'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.tasks
+   WHERE id = current_setting('clyvora.test.task_assigned')::uuid),
+  0::bigint,
+  'A terminated former member cannot read formerly assigned tasks'
+);
+SELECT extensions.is(
+  (SELECT pg_catalog.count(*)
+   FROM public.task_attachments
+   WHERE storage_path = current_setting('clyvora.test.termination_attachment_path')),
+  0::bigint,
+  'A terminated former member cannot read attachment metadata'
+);
+RESET ROLE;
 
 SELECT * FROM extensions.finish();
 ROLLBACK;

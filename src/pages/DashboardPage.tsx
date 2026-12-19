@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
-  ArrowDownRight,
   ArrowRight,
-  ArrowUpRight,
   BriefcaseBusiness,
   CalendarDays,
   CheckCircle2,
@@ -29,6 +27,8 @@ import { useAuth } from '../auth/useAuth'
 import { useOrganizationAccess } from '../auth/useOrganizationAccess'
 import { loadProjectProgress } from '../lib/projectManagement'
 import { supabase } from '../lib/supabase'
+import { createTaskDetailPath } from '../lib/taskNavigation'
+import { WorkforceDashboardSummary } from './WorkforcePages'
 import {
   taskRowSchema,
   taskStatusLabels,
@@ -356,6 +356,19 @@ function formatStatus(status: string) {
   return status.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase())
 }
 
+function formatDeadlineDate(
+  value: string,
+  options: Intl.DateTimeFormatOptions,
+) {
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  const date = dateOnly
+    ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+    : new Date(value)
+  return Number.isNaN(date.getTime())
+    ? ''
+    : date.toLocaleDateString(undefined, options)
+}
+
 function formatDate(value: string | null) {
   if (!value) return 'No date set'
   return new Date(value).toLocaleDateString(undefined, {
@@ -516,12 +529,14 @@ export default function DashboardPage() {
         title: project.name,
         type: 'Project deadline',
         date: project.ends_on,
+        to: `/app/projects/${project.id}`,
       })),
     ...data.upcomingTasks.map((task) => ({
       id: `task-${task.id}`,
       title: task.title,
       type: 'Task due',
       date: task.due_at,
+      to: createTaskDetailPath(task.project_id, task.id) ?? '/app/tasks',
     })),
   ]
     .sort((left, right) => (left.date ?? '').localeCompare(right.date ?? ''))
@@ -587,8 +602,8 @@ export default function DashboardPage() {
     },
     {
       label: 'Attendance today',
-      value: 'Not configured',
-      note: 'Attendance data is not in this database schema',
+      value: 'View details',
+      note: 'Attendance and leave metrics',
       icon: CalendarDays,
       tone: 'ivory' as const,
     },
@@ -629,6 +644,7 @@ export default function DashboardPage() {
           <StatCard key={metric.label} {...metric} />
         ))}
       </section>
+      <WorkforceDashboardSummary />
 
       <section className="dashboard-chart-grid" aria-label="Work analytics">
         <article className="dashboard-panel project-progress-panel">
@@ -811,15 +827,14 @@ export default function DashboardPage() {
               <span className="panel-eyebrow">PEOPLE</span>
               <h2>Attendance overview</h2>
             </div>
-            <span className="unavailable-chip">NOT CONFIGURED</span>
+            <Link to="/app/attendance" className="panel-link">
+              Open attendance <ArrowRight size={14} />
+            </Link>
           </div>
           <div className="unavailable-data">
             <Clock3 size={24} aria-hidden="true" />
-            <strong>No attendance records available</strong>
-            <p>
-              The current database schema does not include attendance tables.
-              This view will populate when attendance data is added.
-            </p>
+            <strong>Check-in and correction tools</strong>
+            <p>Open Attendance to record work time and review correction requests.</p>
           </div>
         </article>
       </section>
@@ -878,18 +893,23 @@ export default function DashboardPage() {
           </div>
           {upcomingDeadlines.length ? (
             <div className="deadline-list">
-              {upcomingDeadlines.map((deadline) => (
-                <div className="deadline-item" key={deadline.id}>
+            {upcomingDeadlines.map((deadline) => (
+              <Link
+                className="deadline-item"
+                key={deadline.id}
+                to={deadline.to}
+                aria-label={`${deadline.type}: ${deadline.title}`}
+              >
                   <span className="deadline-date">
-                    <small>{deadline.date ? new Date(deadline.date).toLocaleDateString(undefined, { month: 'short' }) : ''}</small>
-                    <strong>{deadline.date ? new Date(deadline.date).toLocaleDateString(undefined, { day: '2-digit' }) : '—'}</strong>
+                  <small>{deadline.date ? formatDeadlineDate(deadline.date, { month: 'short' }) : ''}</small>
+                  <strong>{deadline.date ? formatDeadlineDate(deadline.date, { day: '2-digit' }) || '—' : '—'}</strong>
                   </span>
                   <span className="deadline-copy">
                     <strong>{deadline.title}</strong>
                     <small>{deadline.type}</small>
                   </span>
                   <ArrowRight size={14} aria-hidden="true" />
-                </div>
+              </Link>
               ))}
             </div>
           ) : (
@@ -929,26 +949,23 @@ export default function DashboardPage() {
         <article className="dashboard-panel approvals-panel">
           <div className="panel-heading">
             <div>
-              <span className="panel-eyebrow">REVIEW QUEUE</span>
-              <h2>Pending approvals</h2>
+              <span className="panel-eyebrow">TIME AWAY</span>
+              <h2>Leave management</h2>
             </div>
-            <ArrowUpRight size={17} className="muted-icon" />
+            <Link to="/app/leave" className="panel-link">Open leave <ArrowRight size={14} /></Link>
           </div>
           <div className="unavailable-data approvals-empty">
-            <ArrowDownRight size={22} aria-hidden="true" />
-            <strong>Approvals are not configured</strong>
-            <p>
-              The current database schema has no approval or leave-request
-              records to display.
-            </p>
+            <CalendarDays size={22} aria-hidden="true" />
+            <strong>Leave requests and balances</strong>
+            <p>Submit requests, review balances, and approve leave where your role permits.</p>
           </div>
         </article>
       </section>
 
       <p className="dashboard-data-note">
         Metrics are live database counts limited by your selected organization
-        and PostgreSQL row-level security. Attendance and approvals are not
-        available in the current schema.
+        and PostgreSQL row-level security. Workforce reporting contains
+        factual attendance, leave, task, and acknowledged activity records.
       </p>
     </main>
   )

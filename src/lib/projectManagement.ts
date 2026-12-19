@@ -52,6 +52,7 @@ export const projectMemberSchema = z.object({
   project_id: z.string().uuid(),
   user_id: z.string().uuid(),
   project_role: z.enum(projectRoles),
+  can_comment: z.boolean(),
   created_at: z.string(),
 })
 
@@ -106,7 +107,8 @@ export async function hasProjectPermission(
   permissionKey:
     | 'projects:manage'
     | 'projects:create_assigned'
-    | 'memberships:manage',
+    | 'memberships:manage'
+    | 'tasks:read',
 ) {
   const { data, error } = await supabase.rpc('has_organization_permission', {
     p_organization_id: organizationId,
@@ -132,6 +134,74 @@ export async function canManageProject(
     throw new Error('The project authorization response was invalid.')
   }
   return data
+}
+
+export async function canManageProjectTasks(
+  organizationId: string,
+  projectId: string,
+) {
+  const { data, error } = await supabase.rpc('can_manage_project_tasks', {
+    p_organization_id: organizationId,
+    p_project_id: projectId,
+  })
+  if (error) throw error
+  if (typeof data !== 'boolean') {
+    throw new Error('The task authorization response was invalid.')
+  }
+  return data
+}
+
+export async function canManageProjectMemberships(
+  organizationId: string,
+  projectId: string,
+) {
+  const { data, error } = await supabase.rpc(
+    'can_manage_project_membership',
+    {
+      p_organization_id: organizationId,
+      p_project_id: projectId,
+      p_user_id: null,
+      p_old_role: null,
+      p_new_role: null,
+    },
+  )
+  if (error) throw error
+  if (typeof data !== 'boolean') {
+    throw new Error('The project membership authorization response was invalid.')
+  }
+  return data
+}
+
+export async function setProjectMemberCommentPermission(
+  organizationId: string,
+  projectId: string,
+  userId: string,
+  canComment: boolean,
+) {
+  const { error } = await supabase.rpc(
+    'set_project_member_comment_permission',
+    {
+      p_organization_id: organizationId,
+      p_project_id: projectId,
+      p_user_id: userId,
+      p_can_comment: canComment,
+    },
+  )
+  if (error) throw error
+}
+
+export async function deleteProjectWithAttachments(
+  organizationId: string,
+  projectId: string,
+) {
+  const { data, error } = await supabase.functions.invoke<{ deleted: boolean }>(
+    'delete-project',
+    { body: { organization_id: organizationId, project_id: projectId } },
+  )
+  if (error) throw error
+  if (data?.deleted !== true) {
+    throw new Error('The project deletion response was invalid.')
+  }
 }
 
 export async function loadOrganizationProjectPeople(organizationId: string) {
