@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { unzipSync } from 'https://esm.sh/fflate@0.8.2'
 import { resolveAppUrl } from '../_shared/appUrl.ts'
 import { reportAiFailure } from './failureReporting.ts'
 import { rateLimitResponse } from './rateLimit.ts'
@@ -169,9 +170,12 @@ if (import.meta.main) Deno.serve(async (request) => {
   const anonKey = Deno.env.get('SUPABASE_ANON_KEY')
     ?? Deno.env.get('SUPABASE_PUBLISHABLE_KEY')
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
+  const geminiApiKey = Deno.env.get('GEMINI_API_KEY')
+  const geminiModel = Deno.env.get('GEMINI_MODEL') ?? 'gemini-3.5-flash-lite'
   const apiKey = Deno.env.get('OPENAI_API_KEY')
   const model = Deno.env.get('OPENAI_MODEL') ?? 'gpt-4.1-mini'
-  if (!supabaseUrl || !anonKey || !serviceRoleKey || !apiKey) {
+  const useGemini = Boolean(geminiApiKey)
+  if (!supabaseUrl || !anonKey || !serviceRoleKey || (!geminiApiKey && !apiKey)) {
     return jsonResponse(
       { message: 'AI processing is not configured for this deployment.' },
       503,
@@ -341,7 +345,209 @@ if (import.meta.main) Deno.serve(async (request) => {
     }
 
     const providerTimeoutSignal = AbortSignal.timeout(providerRequestTimeoutMs)
-    const response = await fetchWithTimeout(
+    let response: Response
+    let providerPayload: unknown
+    let outputTextValue: string | null = null
+
+    if (useGemini && geminiApiKey) {
+      const decodeBase64Bytes = (b64: string) => {
+        const bin = atob(b64)
+        const bytes = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+        return bytes
+      }
+
+      const extractDocxText = (bytes: Uint8Array): string => {
+        const files = unzipSync(bytes)
+        const docXmlBytes = files['word/document.xml']
+        if (!docXmlBytes) return ''
+        const xml = new TextDecoder().decode(docXmlBytes)
+        return xml
+          .replace(/<\/w:(?:p|tr)>/g, '\n')
+          .replace(/<w:br[^>]*\/>/g, '\n')
+          .replace(/<w:tab[^>]*\/>/g, '\t')
+          .replace(/<[^>]+>/g, '')
+          .replace(/&amp;/g, '&')
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"')
+          .replace(/&apos;/g, "'")
+          .replace(/[ \t]+\n/g, '\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim()
+      }
+
+      const geminiParts: Array<Record<string, unknown>> = []
+      for (const item of content) {
+        if (!isRecord(item) || typeof item.type !== 'string') continue
+        if (item.type === 'input_text' && typeof item.text === 'string') {
+          geminiParts.push({ text: item.text })
+        } else if (item.type === 'input_image' && typeof item.image_url === 'string') {
+          const match = item.image_url.match(/^data:([^;]+);base64,(.+)$/)
+          if (match) {
+            geminiParts.push({ inlineData: { mimeType: match[1], data: match[2] } })
+          }
+        } else if (item.type === 'input_file' && typeof item.file_data === 'string') {
+          const match = item.file_data.match(/^data:([^;]+);base64,(.+)$/)
+          if (!match) continue
+          const mimeType = match[1]
+          const base64Data = match[2]
+          if (mimeType === 'text/csv' || mimeType === 'text/plain') {
+            const text = new TextDecoder().decode(decodeBase64Bytes(base64Data))
+            geminiParts.push({ text: `[File: ${String(item.filename ?? 'file')}]\n${text}` })
+          } else if (mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+            const text = extractDocxText(decodeBase64Bytes(base64Data))
+            geminiParts.push({ text: `[DOCX: ${String(item.filename ?? 'document.docx')}]\n${text}` })
+          } else if (mimeType === 'application/pdf') {
+            geminiParts.push({ inlineData: { mimeType, data: base64Data } })
+          }
+        }
+      }
+
+      const retryableStatuses = new Set([429, 500, 503])
+      const retryDelaysMs = [1000, 2000, 4000]
+      const maxAttempts = 3
+      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`
+      const geminiRequestInit: RequestInit = {
+        method: 'POST',
+        signal: providerTimeoutSignal,
+        headers: {
+          'x-goog-api-key': geminiApiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: geminiParts }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'OBJECT',
+              properties: {
+                summary: { type: 'STRING' },
+                answer: { type: 'STRING' },
+                tasks: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      title: { type: 'STRING' },
+                      description: { type: 'STRING' },
+                      priority: { type: 'STRING', enum: ['low', 'normal', 'high', 'urgent'] },
+                    },
+                    required: ['title', 'description', 'priority'],
+                  },
+                },
+                milestones: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      title: { type: 'STRING' },
+                      description: { type: 'STRING' },
+                      date: { type: 'STRING', nullable: true },
+                    },
+                    required: ['title', 'description', 'date'],
+                  },
+                },
+                workflows: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      title: { type: 'STRING' },
+                      description: { type: 'STRING' },
+                      steps: { type: 'ARRAY', items: { type: 'STRING' } },
+                    },
+                    required: ['title', 'description', 'steps'],
+                  },
+                },
+                design_recommendations: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      title: { type: 'STRING' },
+                      description: { type: 'STRING' },
+                      category: { type: 'STRING' },
+                    },
+                    required: ['title', 'description', 'category'],
+                  },
+                },
+              },
+              required: ['summary', 'answer', 'tasks', 'milestones', 'workflows', 'design_recommendations'],
+            },
+          },
+        }),
+      }
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        response = await fetchWithTimeout(
+          fetch,
+          geminiUrl,
+          geminiRequestInit,
+          providerRequestTimeoutMs,
+          'provider_timeout',
+        )
+        if (!retryableStatuses.has(response.status) || attempt === maxAttempts) {
+          break
+        }
+        const retryAfterHeader = response.headers.get('retry-after')?.trim() ?? null
+        let delayMs = retryDelaysMs[attempt - 1]
+        if (retryAfterHeader) {
+          if (/^\d+$/.test(retryAfterHeader)) {
+            const seconds = Number.parseInt(retryAfterHeader, 10)
+            if (Number.isFinite(seconds)) {
+              delayMs = Math.min(Math.max(seconds * 1000, 0), 10000)
+            }
+          } else {
+            const parsedDateMs = Date.parse(retryAfterHeader)
+            if (Number.isFinite(parsedDateMs)) {
+              delayMs = Math.min(Math.max(parsedDateMs - Date.now(), 0), 10000)
+            }
+          }
+        }
+        console.warn('ai-assistant gemini transient error, retrying:', {
+          attempt,
+          status: response.status,
+          delayMs,
+        })
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
+      }
+      await renewLease()
+      providerRequestId = null
+      try {
+        providerPayload = await response.json()
+      } catch (error) {
+        if (providerTimeoutSignal.aborted) {
+          throw new AIRequestTimeoutError('provider_timeout')
+        }
+        throw error
+      }
+      const usageMeta = isRecord(providerPayload) && isRecord(providerPayload.usageMetadata)
+        ? providerPayload.usageMetadata
+        : {}
+      providerInputTokens = typeof usageMeta.promptTokenCount === 'number'
+        && Number.isInteger(usageMeta.promptTokenCount)
+        && usageMeta.promptTokenCount >= 0
+        && usageMeta.promptTokenCount <= 1000000
+        ? usageMeta.promptTokenCount
+        : null
+      providerOutputTokens = typeof usageMeta.candidatesTokenCount === 'number'
+        && Number.isInteger(usageMeta.candidatesTokenCount)
+        && usageMeta.candidatesTokenCount >= 0
+        && usageMeta.candidatesTokenCount <= 1000000
+        ? usageMeta.candidatesTokenCount
+        : null
+      const candidates = isRecord(providerPayload) && Array.isArray(providerPayload.candidates)
+        ? providerPayload.candidates
+        : []
+      const firstCandidate = candidates[0]
+      const parts = isRecord(firstCandidate) && isRecord(firstCandidate.content) && Array.isArray(firstCandidate.content.parts)
+        ? firstCandidate.content.parts
+        : []
+      const firstPart = parts.find((p) => isRecord(p) && typeof p.text === 'string')
+      outputTextValue = isRecord(firstPart) && typeof firstPart.text === 'string' ? firstPart.text : null
+    } else {
+    response = await fetchWithTimeout(
       fetch,
       'https://api.openai.com/v1/responses',
       {
@@ -440,7 +646,6 @@ if (import.meta.main) Deno.serve(async (request) => {
     providerRequestId = responseRequestId && responseRequestId.length <= 200
       ? responseRequestId
       : null
-    let providerPayload: unknown
     try {
       providerPayload = await response.json()
     } catch (error) {
@@ -469,6 +674,14 @@ if (import.meta.main) Deno.serve(async (request) => {
       && providerPayload.id.length <= 200) {
       providerRequestId ??= providerPayload.id
     }
+    const outputs = isRecord(providerPayload) && Array.isArray(providerPayload.output) ? providerPayload.output : []
+    const foundOutputText = outputs.flatMap((item) =>
+      isRecord(item) && Array.isArray(item.content) ? item.content : [],
+    ).find((item) => isRecord(item) && item.type === 'output_text')
+    outputTextValue = isRecord(foundOutputText) && typeof foundOutputText.text === 'string'
+      ? foundOutputText.text
+      : null
+    }
     const { error: usageError } = await admin.rpc(
       'record_ai_job_provider_response_from_edge',
       {
@@ -484,18 +697,23 @@ if (import.meta.main) Deno.serve(async (request) => {
     }
     await renewLease()
     if (!response.ok || !isRecord(providerPayload)) {
+      const providerError = isRecord(providerPayload) && isRecord(providerPayload.error)
+        ? providerPayload.error
+        : null
+      console.error('ai-assistant provider error:', {
+        status: response.status,
+        type: typeof providerError?.type === 'string' ? providerError.type : null,
+        code: typeof providerError?.code === 'string' ? providerError.code : null,
+        message: typeof providerError?.message === 'string' ? providerError.message : null,
+      })
       throw new Error('The AI provider could not process this request.')
     }
-    const outputs = Array.isArray(providerPayload.output) ? providerPayload.output : []
-    const outputText = outputs.flatMap((item) =>
-      isRecord(item) && Array.isArray(item.content) ? item.content : [],
-    ).find((item) => isRecord(item) && item.type === 'output_text')
-    if (!isRecord(outputText) || typeof outputText.text !== 'string') {
+    if (typeof outputTextValue !== 'string') {
       throw new Error('The AI provider returned no structured proposal.')
     }
     let result: unknown
     try {
-      result = JSON.parse(outputText.text)
+      result = JSON.parse(outputTextValue)
     } catch {
       throw new Error('The AI provider returned an invalid proposal.')
     }

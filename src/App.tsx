@@ -37,6 +37,7 @@ import CalendarPage from './pages/CalendarPage'
 import NotificationsPage from './pages/NotificationsPage'
 import OrganizationSettingsPage from './pages/OrganizationSettingsPage'
 import AIAssistantPage from './pages/AIAssistantPage'
+import AIAgentsPage from './pages/AIAgentsPage'
 import AccountSecurityPage from './pages/AccountSecurityPage'
 import {
   ForgotPasswordPage,
@@ -134,6 +135,7 @@ function App() {
           <Route path="/app/calendar" element={<CalendarPage />} />
           <Route path="/app/notifications" element={<NotificationsPage />} />
           <Route path="/app/ai" element={<AIAssistantPage />} />
+          <Route path="/app/agents" element={<AIAgentsPage />} />
           <Route path="/app/account" element={<AccountSecurityPage />} />
           <Route path="/app/settings" element={<OrganizationSettingsPage />} />
           <Route

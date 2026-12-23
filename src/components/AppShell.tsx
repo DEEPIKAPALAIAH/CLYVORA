@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Bell,
+  Bot,
   BriefcaseBusiness,
   Building2,
   CalendarDays,
@@ -51,6 +52,7 @@ const navigation = [
   { label: 'Calendar', to: '/app/calendar', icon: CalendarDays },
   { label: 'Notifications', to: '/app/notifications', icon: Bell },
   { label: 'AI workspace', to: '/app/ai', icon: Sparkles },
+  { label: 'AI Agents', to: '/app/agents', icon: Bot },
   { label: 'Reports & Analytics', to: '/app/reports', icon: ChartNoAxesCombined },
   {
     label: 'Organization members',

@@ -475,16 +475,27 @@
     // },
   },
 
-  "functions": {
-    // The function validates user JWTs itself and requires a separate secret for scheduled jobs.
-    "email-service": {
-      "verify_jwt": false
-    },
-    // The function verifies its own rotating deployment secret for scheduled invocations.
-    "ai-retention-cleanup": {
-      "verify_jwt": false
-    }
+ "functions": {
+  // The function validates user JWTs itself and requires a separate secret for scheduled jobs.
+  "email-service": {
+    "verify_jwt": false
   },
+
+  // The function verifies its own rotating deployment secret for scheduled invocations.
+  "ai-retention-cleanup": {
+    "verify_jwt": false
+  },
+
+  // Task Monitoring Agent validates its own authentication.
+  "task-monitor-agent": {
+    "verify_jwt": false
+  },
+
+  // Report Generation Agent validates its own authentication.
+  "report-generation-agent": {
+    "verify_jwt": false
+  }
+},
 
   "analytics": {
     "enabled": true,
